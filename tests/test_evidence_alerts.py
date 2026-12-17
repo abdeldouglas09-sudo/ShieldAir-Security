@@ -137,3 +137,32 @@ def test_detect_cli_forced_night_and_weapon_model_warning(tmp_path, monkeypatch,
     assert cli.main(["detect", str(site), "--camera", "entry-tapo", "--condition", "night", "--no-evidence"]) == 0
     err = capsys.readouterr().err
     assert "need --weapon-model" in err and "conditions {'night': 5}" in err
+
+
+def test_local_webhook_receiver_accepts_signed_and_rejects_forged(tmp_path, capsys, monkeypatch):
+    import importlib.util
+    import threading
+    from http.server import HTTPServer
+
+    from shieldair.notifications.channels import WebhookChannel
+    from shieldair.notifications.models import Alert
+
+    spec = importlib.util.spec_from_file_location("rx", Path(__file__).resolve().parent.parent / "scripts" /
+                                                  "webhook_receiver.py")
+    rx = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rx)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")         # never send a local test through an HTTP proxy
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    log = tmp_path / "rx.jsonl"
+    srv = HTTPServer(("127.0.0.1", 0), rx.make_handler(SECRET.encode(), str(log)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/alerts"
+    al = Alert("s-1", "s", "perimeter_intrusion", Severity.HIGH, "yard", "1 person inside yard", 0, 0)
+    try:
+        assert WebhookChannel("ok", url, SECRET.encode(), retries=0).send(al, "created")
+        assert not WebhookChannel("forged", url, b"y" * 40, retries=0).send(al, "created")
+    finally:
+        srv.shutdown()
+    out = capsys.readouterr().out
+    assert "created" in out and "REJECTED" in out
+    assert len(log.read_text().splitlines()) == 1

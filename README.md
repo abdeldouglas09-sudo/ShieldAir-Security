@@ -100,6 +100,9 @@ Unknown keys are rejected, so typos fail loudly.
 
 ## Testing the detector on video or a Tapo camera
 
+Step-by-step session with clips, a live Tapo, a local signed-webhook receiver and expected results:
+[docs/MORNING_TEST_CHECKLIST.md](docs/MORNING_TEST_CHECKLIST.md).
+
 ```bash
 pip install ultralytics lap opencv-python-headless
 # recorded clip, no site: detections only, written to a masked/annotated video
