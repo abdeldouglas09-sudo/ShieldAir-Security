@@ -1,0 +1,125 @@
+# Example large event (fictional coordinates). Crowd zones automatically become
+# no-fly zones: drones watch crowds from the side and never fly over people.
+site:
+  name: example-festival
+  type: event
+  timezone: America/Chicago
+  home: [32.7456812, -97.0945]
+  boundary:
+  - [32.7455014, -97.0977078]
+  - [32.7455014, -97.0912922]
+  - [32.7490986, -97.0912922]
+  - [32.7490986, -97.0977078]
+airspace:
+  min_alt_m: 30
+  max_alt_m: 110
+  crowd_standoff_m: 15
+  zones:
+  - name: lot
+    kind: corridor
+    polygon:
+    - [32.7455014, -97.0977078]
+    - [32.7455014, -97.0912922]
+    - [32.7490986, -97.0912922]
+    - [32.7490986, -97.0977078]
+  - name: medevac-pad
+    kind: no_fly
+    polygon:
+    - [32.7484691, -97.0920407]
+    - [32.7484691, -97.0913991]
+    - [32.7490087, -97.0913991]
+    - [32.7490087, -97.0920407]
+    standoff_m: 20
+  transit_nodes:
+  - [32.7458611, -97.0972801]
+  - [32.7458611, -97.0917199]
+  - [32.7487389, -97.0917199]
+  - [32.7487389, -97.0972801]
+privacy:
+  facades: []
+fleet:
+  spares: 2
+  spec:
+    cruise_speed_ms: 8
+    patrol_alt_m: 50
+    endurance_min: 35
+    charge_min: 35
+  drones:
+  - id: ev-1
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-2
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-3
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-4
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-5
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-6
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-7
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-8
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-9
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-10
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-11
+    type: sim
+    pad: [32.7456812, -97.0945]
+  - id: ev-12
+    type: sim
+    pad: [32.7456812, -97.0945]
+profiles:
+- type: crowd
+  name: crowd
+  warn_density: 2.0
+  critical_density: 4.0
+  zones:
+  - name: main-stage-pit
+    polygon:
+    - [32.7478396, -97.0951416]
+    - [32.7478396, -97.0938584]
+    - [32.7483792, -97.0938584]
+    - [32.7483792, -97.0951416]
+  - name: north-gate
+    polygon:
+    - [32.7488288, -97.0948208]
+    - [32.7488288, -97.0941792]
+    - [32.7490986, -97.0941792]
+    - [32.7490986, -97.0948208]
+- type: perimeter
+  name: backstage
+  polygon:
+  - [32.7484242, -97.0951416]
+  - [32.7484242, -97.0938584]
+  - [32.748649, -97.0938584]
+  - [32.748649, -97.0951416]
+  approach_buffer_m: 5
+- type: vehicle
+  name: pedestrian-zone
+  min_dwell_s: 10
+  zones:
+  - name: midway
+    polygon:
+    - [32.7468503, -97.0961039]
+    - [32.7468503, -97.0928961]
+    - [32.7477497, -97.0928961]
+    - [32.7477497, -97.0961039]
+notifications:
+  cooldown_s: 60
+  escalate_after_s: 45
+  channels:
+  - name: log
+    type: log

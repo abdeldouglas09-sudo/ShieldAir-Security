@@ -1,0 +1,135 @@
+# Example fenced warehouse / industrial yard (fictional coordinates).
+# The dispatch webhook secret is read from SHIELDAIR_DISPATCH_SECRET (>= 32 bytes).
+site:
+  name: example-warehouse
+  type: warehouse
+  timezone: America/Chicago
+  home: [29.7604, -95.3698]
+  boundary:
+  - [29.7586014, -95.3723899]
+  - [29.7586014, -95.3672101]
+  - [29.7621986, -95.3672101]
+  - [29.7621986, -95.3723899]
+airspace:
+  min_alt_m: 25
+  max_alt_m: 120
+  zones:
+  - name: neighbour-yard
+    kind: no_fly
+    polygon:
+    - [29.7614792, -95.3682461]
+    - [29.7614792, -95.3672101]
+    - [29.7621986, -95.3672101]
+    - [29.7621986, -95.3682461]
+    standoff_m: 10
+fleet:
+  spares: 1
+  spec:
+    cruise_speed_ms: 10
+    patrol_alt_m: 40
+    endurance_min: 30
+    charge_min: 40
+  drones:
+  - id: wh-1
+    type: mavlink
+    connection: udpin:0.0.0.0:14551
+    target_sysid: 1
+    signing_key_env: SHIELDAIR_SIGNING_WH1
+    require_signing: true
+  - id: wh-2
+    type: mavlink
+    connection: udpin:0.0.0.0:14552
+    target_sysid: 2
+    signing_key_env: SHIELDAIR_SIGNING_WH2
+    require_signing: true
+  - id: wh-3
+    type: mavlink
+    connection: udpin:0.0.0.0:14553
+    target_sysid: 3
+    signing_key_env: SHIELDAIR_SIGNING_WH3
+    require_signing: true
+  - id: wh-4
+    type: mavlink
+    connection: udpin:0.0.0.0:14554
+    target_sysid: 4
+    signing_key_env: SHIELDAIR_SIGNING_WH4
+    require_signing: true
+  - id: wh-5
+    type: mavlink
+    connection: udpin:0.0.0.0:14555
+    target_sysid: 5
+    signing_key_env: SHIELDAIR_SIGNING_WH5
+    require_signing: true
+  - id: wh-6
+    type: mavlink
+    connection: udpin:0.0.0.0:14556
+    target_sysid: 6
+    signing_key_env: SHIELDAIR_SIGNING_WH6
+    require_signing: true
+  - id: wh-7
+    type: mavlink
+    connection: udpin:0.0.0.0:14557
+    target_sysid: 7
+    signing_key_env: SHIELDAIR_SIGNING_WH7
+    require_signing: true
+  - id: wh-8
+    type: mavlink
+    connection: udpin:0.0.0.0:14558
+    target_sysid: 8
+    signing_key_env: SHIELDAIR_SIGNING_WH8
+    require_signing: true
+profiles:
+- type: perimeter
+  name: fence-line
+  polygon:
+  - [29.7586463, -95.3723381]
+  - [29.7586463, -95.3672619]
+  - [29.7621537, -95.3672619]
+  - [29.7621537, -95.3723381]
+  armed_hours:
+  - 18
+  - 6
+  approach_buffer_m: 20
+- type: vehicle
+  name: docks
+  allowed_hours:
+  - 6
+  - 20
+  min_dwell_s: 30
+  zones:
+  - name: loading-dock
+    polygon:
+    - [29.761749, -95.370836]
+    - [29.761749, -95.368764]
+    - [29.7621537, -95.368764]
+    - [29.7621537, -95.370836]
+- type: loitering
+  name: gates
+  dwell_s: 180
+  radius_m: 12
+  zones:
+  - name: main-gate
+    polygon:
+    - [29.7586014, -95.3700072]
+    - [29.7586014, -95.3695928]
+    - [29.7588712, -95.3695928]
+    - [29.7588712, -95.3700072]
+notifications:
+  cooldown_s: 90
+  escalate_after_s: 60
+  channels:
+  - name: log
+    type: log
+  - name: dispatch
+    type: webhook
+    url: https://soc.example.com/shieldair/alerts
+    secret_env: SHIELDAIR_DISPATCH_SECRET
+  routes:
+  - channels:
+    - log
+    min_severity: info
+  - channels:
+    - dispatch
+    min_severity: medium
+  escalation_channels:
+  - dispatch

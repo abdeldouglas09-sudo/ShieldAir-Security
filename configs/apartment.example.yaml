@@ -1,0 +1,201 @@
+# Example apartment complex (fictional coordinates). Secrets come from env vars.
+site:
+  name: example-apartments
+  type: apartment
+  timezone: America/Chicago
+  home: [30.2672, -97.7431]
+  boundary:
+  - [30.2663007, -97.7446619]
+  - [30.2663007, -97.7415381]
+  - [30.2680993, -97.7415381]
+  - [30.2680993, -97.7446619]
+airspace:
+  min_alt_m: 35
+  max_alt_m: 110
+  zones:
+  - name: building-a
+    kind: privacy
+    polygon:
+    - [30.2668403, -97.7437248]
+    - [30.2668403, -97.7433083]
+    - [30.2675597, -97.7433083]
+    - [30.2675597, -97.7437248]
+    standoff_m: 25
+  - name: building-b
+    kind: privacy
+    polygon:
+    - [30.2668403, -97.7428917]
+    - [30.2668403, -97.7424752]
+    - [30.2675597, -97.7424752]
+    - [30.2675597, -97.7428917]
+    standoff_m: 25
+  - name: pool
+    kind: no_fly
+    polygon:
+    - [30.2676497, -97.7432041]
+    - [30.2676497, -97.7429959]
+    - [30.2678295, -97.7429959]
+    - [30.2678295, -97.7432041]
+  - name: north-quiet
+    kind: quiet
+    polygon:
+    - [30.2678295, -97.7446619]
+    - [30.2678295, -97.7431]
+    - [30.2680993, -97.7431]
+    - [30.2680993, -97.7446619]
+    min_alt_m: 60
+    quiet_hours:
+    - 22
+    - 7
+  - name: south-band
+    kind: corridor
+    polygon:
+    - [30.2663007, -97.7446619]
+    - [30.2663007, -97.7415381]
+    - [30.2665705, -97.7415381]
+    - [30.2665705, -97.7446619]
+  - name: north-band
+    kind: corridor
+    polygon:
+    - [30.2678295, -97.7446619]
+    - [30.2678295, -97.7415381]
+    - [30.2680993, -97.7415381]
+    - [30.2680993, -97.7446619]
+  - name: west-band
+    kind: corridor
+    polygon:
+    - [30.2663007, -97.7446619]
+    - [30.2663007, -97.7443495]
+    - [30.2680993, -97.7443495]
+    - [30.2680993, -97.7446619]
+  - name: east-band
+    kind: corridor
+    polygon:
+    - [30.2663007, -97.7418505]
+    - [30.2663007, -97.7415381]
+    - [30.2680993, -97.7415381]
+    - [30.2680993, -97.7418505]
+  transit_nodes:
+  - [30.2664356, -97.7445057]
+  - [30.2664356, -97.7416943]
+  - [30.2679644, -97.7416943]
+  - [30.2679644, -97.7445057]
+  - [30.2664356, -97.7431]
+privacy:
+  margin_px: 12
+  facades:
+  - name: a-s
+    a: [30.2668403, -97.7437248]
+    b: [30.2668403, -97.7433083]
+    bottom_m: 0
+    top_m: 18
+  - name: a-e
+    a: [30.2668403, -97.7433083]
+    b: [30.2675597, -97.7433083]
+    bottom_m: 0
+    top_m: 18
+  - name: a-n
+    a: [30.2675597, -97.7433083]
+    b: [30.2675597, -97.7437248]
+    bottom_m: 0
+    top_m: 18
+  - name: a-w
+    a: [30.2675597, -97.7437248]
+    b: [30.2668403, -97.7437248]
+    bottom_m: 0
+    top_m: 18
+  - name: b-s
+    a: [30.2668403, -97.7428917]
+    b: [30.2668403, -97.7424752]
+    bottom_m: 0
+    top_m: 18
+  - name: b-e
+    a: [30.2668403, -97.7424752]
+    b: [30.2675597, -97.7424752]
+    bottom_m: 0
+    top_m: 18
+  - name: b-n
+    a: [30.2675597, -97.7424752]
+    b: [30.2675597, -97.7428917]
+    bottom_m: 0
+    top_m: 18
+  - name: b-w
+    a: [30.2675597, -97.7428917]
+    b: [30.2668403, -97.7428917]
+    bottom_m: 0
+    top_m: 18
+fleet:
+  spares: 1
+  station_inset_m: 15
+  spec:
+    cruise_speed_ms: 8
+    patrol_alt_m: 45
+    endurance_min: 32
+    reserve_pct: 22
+    charge_min: 45
+  drones:
+  - id: sa-1
+    type: sim
+    pad: [30.2664086, -97.7431208]
+  - id: sa-2
+    type: sim
+    pad: [30.2664086, -97.7430792]
+  - id: sa-3
+    type: sim
+    pad: [30.2664086, -97.7430375]
+  - id: sa-4
+    type: sim
+    pad: [30.2664086, -97.7431625]
+  - id: sa-5
+    type: sim
+    pad: [30.2664086, -97.7431208]
+  - id: sa-6
+    type: sim
+    pad: [30.2664086, -97.7430792]
+profiles:
+- type: perimeter
+  name: pool-after-hours
+  polygon:
+  - [30.2676317, -97.743225]
+  - [30.2676317, -97.742975]
+  - [30.2678475, -97.742975]
+  - [30.2678475, -97.743225]
+  armed_hours:
+  - 22
+  - 6
+  approach_buffer_m: 5
+  include_vehicles: false
+- type: vehicle
+  name: fire-lanes
+  min_dwell_s: 60
+  zones:
+  - name: fire-lane-west
+    polygon:
+    - [30.2666604, -97.7442454]
+    - [30.2666604, -97.7440892]
+    - [30.2677396, -97.7440892]
+    - [30.2677396, -97.7442454]
+- type: loitering
+  name: garage-entries
+  dwell_s: 300
+  radius_m: 10
+  active_hours:
+  - 21
+  - 6
+  zones:
+  - name: garage-south
+    polygon:
+    - [30.2663456, -97.7434124]
+    - [30.2663456, -97.7427876]
+    - [30.2665255, -97.7427876]
+    - [30.2665255, -97.7434124]
+notifications:
+  cooldown_s: 120
+  escalate_after_s: 90
+  channels:
+  - name: log
+    type: log
+  routes:
+  - channels:
+    - log
+    min_severity: low
