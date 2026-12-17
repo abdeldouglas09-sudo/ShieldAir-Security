@@ -1,0 +1,36 @@
+[project]
+name = "shieldair"
+version = "0.1.0"
+description = "ShieldAir Security: autonomous N-drone security platform (ArduPilot, pymavlink, ground YOLOv8)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "pymavlink>=2.4.41",
+]
+
+[project.optional-dependencies]
+vision = ["ultralytics>=8.3", "lap>=0.5.12", "opencv-python-headless>=4.10"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+shieldair = "shieldair.__main__:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["shieldair*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]

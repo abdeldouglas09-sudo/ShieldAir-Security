@@ -1,0 +1,8 @@
+# ShieldAir core (flight, privacy, fleet, notifications):
+numpy>=1.26
+pyyaml>=6.0
+pymavlink>=2.4.41
+# Ground-station inference (optional; not needed for tests):
+# ultralytics>=8.3
+# lap>=0.5.12
+# opencv-python-headless>=4.10
