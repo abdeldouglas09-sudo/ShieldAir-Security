@@ -25,6 +25,7 @@ every station is relieved before its drone leaves when a relief is available.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -66,6 +67,7 @@ class Slot:
     flight_s: float = 0.0
     last_step: float | None = None
     investigate: XY | None = None
+    observe: XY | None = None
     investigate_until: float | None = None
     resume_station: str | None = None
     note: str = ""
@@ -132,11 +134,15 @@ class FleetOrchestrator:
             self._emit("investigate_unavailable", "medium", None, f"no drone available to verify {reason}".strip())
             return None
         alt = self.spec.patrol_alt_m
-        route = self.airspace.plan_route(self._pos(best) if best.state != "ground" else best.home, point, alt, hour)
+        start = self._pos(best) if best.state != "ground" else best.home
+        target = point if not self.airspace.check_point(point, alt, hour) else \
+            self.observation_point(point, start, alt, hour)
+        route = self.airspace.plan_route(start, target, alt, hour) if target is not None else None
         if route is None:
             self._emit("investigate_blocked", "medium", best.id, "alert location not reachable within airspace rules")
             return None
-        best.investigate = point
+        best.investigate = point            # what the camera looks at
+        best.observe = target               # where the drone holds (== point when that is legal airspace)
         best.investigate_until = None
         best.resume_station = best.station
         if best.state == "ground":
@@ -148,6 +154,22 @@ class FleetOrchestrator:
             self._fly(best, route, "investigate", now)
         self._emit("investigating", "info", best.id, f"verifying {reason}".strip())
         return best.id
+
+    def observation_point(self, point: XY, start: XY, alt_m: float, hour: float | None = None,
+                          max_range_m: float = 150.0) -> XY | None:
+        """Nearest legal hold point from which to watch `point` when the point itself is not legal
+        airspace (outside the corridors, over a privacy or no-fly zone). Rings of 16 bearings every
+        5 m out to max_range_m; the drone holds there at patrol altitude and points its camera."""
+        r = 5.0
+        while r <= max_range_m:
+            for k in range(16):
+                a = 2 * math.pi * k / 16
+                q = (point[0] + r * math.cos(a), point[1] + r * math.sin(a))
+                if not self.airspace.check_point(q, alt_m, hour) and \
+                        self.airspace.plan_route(start, q, alt_m, hour) is not None:
+                    return q
+            r += 5.0
+        return None
 
     def step(self, now: float, hour: float | None = None) -> None:
         for s in self.slots.values():
@@ -243,7 +265,7 @@ class FleetOrchestrator:
             self._patrol(s, pos, now)
         elif s.state == "investigating":
             if s.investigate_until is not None and now >= s.investigate_until:
-                s.investigate = None
+                s.investigate = s.observe = None
                 st = self._station(s.resume_station)
                 if st is not None and self._holder(st.name) is None:
                     route = self.airspace.plan_route(pos, st.entry, self.spec.patrol_alt_m, hour)
@@ -347,7 +369,7 @@ class FleetOrchestrator:
 
     def _launch_target(self, s: Slot) -> XY | None:
         if s.purpose == "investigate":
-            return s.investigate
+            return s.observe or s.investigate
         st = self._station(s.station)
         return st.entry if st else None
 
@@ -399,7 +421,7 @@ class FleetOrchestrator:
     def _go_home(self, s: Slot, now: float, hour: float | None) -> None:
         self._release(s)
         s.station = None
-        s.investigate = None
+        s.investigate = s.observe = None
         route = self.airspace.plan_route(self._pos(s), s.home, self.spec.patrol_alt_m, hour)
         if route is None:
             s.vehicle.rtl()             # no legal path: the autopilot's direct RTL is the safe fallback

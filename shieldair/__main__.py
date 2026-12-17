@@ -5,12 +5,14 @@
     python -m shieldair sim    config/examples/apartment.yaml --minutes 120 --hour 14
     python -m shieldair detect config/site_profile.yaml --camera gate-tapo --show
     python -m shieldair detect --source clip.mp4 --out masked.mp4      (no site: detections only)
+    python -m shieldair detect site.yaml --camera gate-tapo --alerts     (send signed alerts + save evidence)
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -40,7 +42,15 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("--model", default="yolov8n.pt", help="YOLOv8 weights for RGB")
     d.add_argument("--thermal-model", help="separate weights for thermal video")
     d.add_argument("--sensor", choices=["rgb", "thermal"], help="default: the camera's sensor, else rgb")
-    d.add_argument("--conf", type=float, default=0.25)
+    d.add_argument("--weapon-model", help="custom weights with weapon classes, for the camera's weapon profiles")
+    d.add_argument("--conf", type=float, help="detector floor (default: lowest vision.conditions detector_conf)")
+    d.add_argument("--condition", choices=["auto", "day", "night", "thermal"], default="auto",
+                   help="force day / night / thermal thresholds instead of detecting them from the frame")
+    d.add_argument("--alerts", action="store_true",
+                   help="send alerts to the site's notification channels (signed webhooks); default: print only")
+    d.add_argument("--evidence", help="save masked snapshots / clips / metadata per alert here "
+                                      "(default: the site's evidence.dir)")
+    d.add_argument("--no-evidence", action="store_true", help="do not save evidence")
     d.add_argument("--imgsz", type=int, default=960)
     d.add_argument("--device", help="cpu, 0, cuda:0, mps ...")
     d.add_argument("--every", type=int, default=1, help="process every Nth frame (files)")
@@ -120,30 +130,61 @@ def _sim(cfg: SiteConfig, a) -> int:
 
 
 def _detect(a) -> int:
+    from .notifications.channels import MemoryChannel
+    from .service import CameraRunner, build_camera_pipeline, build_recorder, build_router
     from .vision import live
+    from .vision.conditions import LightingClassifier
     from .vision.pipeline import VisionPipeline
-    from .vision.profiles import build_profiles
-    from .vision.yolo import YoloDetector
+    from .vision.profiles import weapon_labels
+    from .vision.yolo import CombinedDetector, YoloDetector
 
     cfg = load_site(a.config) if a.config else None
     cam = cfg.camera(a.camera) if (cfg and a.camera) else None
     if a.camera and cfg is None:
         raise ConfigError("--camera needs a site profile")
+    if (a.alerts or a.evidence) and cfg is None:
+        raise ConfigError("--alerts / --evidence need a site profile")
     source = a.source or (cam.source if cam else None)
     if not source:
         raise ConfigError("give --source, or a site profile and --camera")
     sensor = a.sensor or (cam.sensor if cam else "rgb")
     pose = cam.pose if cam else None
-    masker = cam.masker if cam else (cfg.masker if cfg else None)
-    profiles = build_profiles(cfg.profiles_raw, cfg.frame) if cfg else []
-    if masker is None:
+    weights = {"rgb": a.model, "thermal": a.thermal_model or a.model}
+    conf = a.conf if a.conf is not None else (min(c.detector_conf for c in cfg.conditions.values()) if cfg else 0.25)
+    detector = YoloDetector(weights, conf=conf, imgsz=a.imgsz, device=a.device)
+
+    if cfg is not None:
+        # Placeholder detector first: the weapon profiles decide which extra classes to keep.
+        pipeline = build_camera_pipeline(cfg, cam, detector)
+        wl = weapon_labels(pipeline.profiles)
+        if wl and a.weapon_model:
+            detector = CombinedDetector([detector, YoloDetector(a.weapon_model, conf=conf, imgsz=a.imgsz,
+                                                                device=a.device, extra_labels=wl, only_extra=True,
+                                                                track_id_offset=1_000_000)])
+            pipeline.detector = detector
+        elif wl:
+            print(f"warning: weapon profile(s) for this camera need --weapon-model (classes {sorted(wl)}); "
+                  "stock COCO weights have no gun class, so they stay quiet", file=sys.stderr)
+        if a.weapon_model and not wl:
+            print("warning: --weapon-model given but no weapon profile lists this camera; ignored", file=sys.stderr)
+        if a.condition != "auto":
+            pipeline.lighting = LightingClassifier(fixed=a.condition, **cfg.lighting)
+    else:
+        pipeline = VisionPipeline(detector, [], lighting=LightingClassifier(
+            fixed=None if a.condition == "auto" else a.condition))
+    if pipeline.masker is None:
         print("warning: no privacy masks configured for this source", file=sys.stderr)
-    if profiles and pose is None:
+    if pipeline.profiles and pose is None:
         print("warning: no camera pose: detections cannot be placed on the site map, zone profiles stay quiet",
               file=sys.stderr)
-    weights = {"rgb": a.model, "thermal": a.thermal_model or a.model}
-    detector = YoloDetector(weights, conf=a.conf, imgsz=a.imgsz, device=a.device)
-    pipeline = VisionPipeline(detector, profiles, masker=masker, drone_id=cam.name if cam else None)
+
+    runner = None
+    if cfg is not None:
+        router = build_router(cfg) if a.alerts else build_router(cfg, [MemoryChannel("local")])
+        recorder = None if a.no_evidence else build_recorder(cfg, cam.name if cam else "source", a.evidence)
+        runner = CameraRunner(router, recorder, meta={"model": weights[sensor], "weapon_model": a.weapon_model})
+        print(f"alerts: {'sent to ' + ', '.join(router.channels) if a.alerts else 'local only (add --alerts to send)'}"
+              f"; evidence: {recorder.root if recorder else 'off'}", file=sys.stderr)
 
     tz = ZoneInfo(cfg.timezone) if cfg else None
 
@@ -159,11 +200,22 @@ def _detect(a) -> int:
         raise ConfigError(str(exc)) from exc
     print(f"source {src.label} ({sensor}), model {weights[sensor]}", file=sys.stderr)
     sink = live.VideoSink(a.out, 0) if a.out else None
-    stats = live.run_detection(src, pipeline, pose, sensor=sensor, every=a.every, max_frames=a.max_frames,
-                               hour=hour, sink=_SinkFps(sink, src, a.every) if sink else None, show=a.show,
-                               on_event=live.jsonl_writer(a.events))
+    try:
+        stats = live.run_detection(src, pipeline, pose, sensor=sensor, every=a.every, max_frames=a.max_frames,
+                                   hour=hour, sink=_SinkFps(sink, src, a.every) if sink else None, show=a.show,
+                                   on_event=live.jsonl_writer(a.events), on_result=runner)
+    finally:
+        if runner is not None:
+            runner.close()
     print(f"frames {stats.frames}, processed {stats.processed} ({stats.fps:.1f}/s), detections {stats.detections}, "
-          f"dropped as private {stats.dropped_private}, events {stats.events} {stats.by_kind}", file=sys.stderr)
+          f"dropped as private {stats.dropped_private}, events {stats.events} {stats.by_kind}, "
+          f"conditions {stats.by_condition}", file=sys.stderr)
+    if runner is not None:
+        print(f"alerts {runner.alerts_created}", file=sys.stderr)
+        for al in runner.router.alerts.values():
+            review = f" review={al.review}" if al.review != "none" else ""
+            print(f"  [{al.severity.name}] {al.id} {al.kind} {al.zone}: {al.message} (x{al.occurrences}){review}"
+                  + (f" evidence {os.path.dirname(al.evidence[0])}" if al.evidence else ""), file=sys.stderr)
     return 0
 
 

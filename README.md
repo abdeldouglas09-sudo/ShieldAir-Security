@@ -23,8 +23,11 @@ shieldair/
     masking.py           windows / balconies projected into each frame and blacked out before inference
   vision/                ground-station AI
     detection.py         Detection, SecurityEvent, georeferencing
-    profiles.py          perimeter intrusion, unauthorized vehicles, crowd density / surge, loitering
-    pipeline.py          frame -> privacy mask -> detector -> georeference -> profiles
+    profiles.py          perimeter intrusion, unauthorized vehicles, crowd density / surge, loitering,
+                         optional fixed-camera weapon profile; multi-frame confirmation (TrackConfirmer)
+    conditions.py        day / night IR / thermal detection and per-condition thresholds
+    pipeline.py          frame -> condition -> privacy mask -> detector -> georeference -> profiles
+    evidence.py          per-alert masked snapshot, short clip and metadata
     yolo.py              Ultralytics YOLOv8 + ByteTrack (optional dependency, lazy import)
     live.py              video file / RTSP / webcam input, live masking, annotated masked output
   fleet/                 N-drone orchestration
@@ -106,7 +109,23 @@ export TAPO_USER=... TAPO_PASS=...      # Tapo app > Advanced Settings > Camera 
 python -m shieldair detect config/site_profile.yaml --camera garage-tapo --show --events events.jsonl
 # thermal footage with its own weights, every 2nd frame, at a given local hour
 python -m shieldair detect site.yaml --source night.mp4 --sensor thermal --thermal-model thermal.pt --every 2 --hour 23
+# send real, HMAC-signed alerts to the site's channels and save evidence (default: print only)
+python -m shieldair detect site.yaml --camera garage-tapo --alerts --evidence evidence/
+# check night thresholds on a day clip, or a custom weapon model on a close camera
+python -m shieldair detect site.yaml --camera garage-tapo --source day.mp4 --condition night
+python -m shieldair detect site.yaml --camera entry-tapo --weapon-model weapons.pt --alerts
 ```
+
+False-alarm controls: intrusions need a track seen in `confirm_frames` frames over `confirm_s`
+(3 frames / 1 s by default in site profiles) and repeat at most every `repeat_s`; the router
+merges repeats of the same kind + zone within `cooldown_s`. Thresholds switch per frame between
+`day`, `night` (IR night mode or dark video) and `thermal` (`vision:` section of the site profile).
+
+Weapons: stock COCO YOLOv8 has no gun class. The `weapon` profile runs only on fixed cameras it
+lists (never on drones or thermal cameras), needs a custom model (`--weapon-model`), and every
+event is `possible_weapon`, CRITICAL, review `pending`: it reaches `notifications.dispatch_channels`
+only after a person calls `AlertRouter.confirm()`. No accuracy is claimed for any of this until it
+is measured on the site's own footage.
 
 Privacy masks are applied to every frame before the model sees it: projected window / balcony
 facades, the camera's fixed `image_masks`, and (with `mask_outside_site`) everything whose line

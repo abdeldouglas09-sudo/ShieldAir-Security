@@ -118,6 +118,10 @@ def test_end_to_end_frame_to_alert_and_external_report():
         ops.step(t, hour=23.0)
     pose = CameraPose(0, 0, 40, 0, 90)
     det.next = [Detection("person", 0.9, 0.45, 0.45, 0.55, 0.5, track_id=3)]   # inside the fence at night
+    # Site profiles confirm an intrusion over 3 frames / 1 s before alerting.
+    for dt in (0.0, 0.5):
+        assert ops.on_frame("wh-1", np.zeros((90, 160, 3), np.uint8), pose, t + dt, hour=23.0).events == []
+    t += 1.0
     res = ops.on_frame("wh-1", np.zeros((90, 160, 3), np.uint8), pose, t, hour=23.0)
     assert any(e.kind == "perimeter_intrusion" for e in res.events)
     created = [p for e, p in sink.sent if e == "created"]
