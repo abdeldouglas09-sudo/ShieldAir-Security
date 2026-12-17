@@ -125,14 +125,18 @@ privacy:
     bottom_m: 0
     top_m: 18
 fleet:
-  spares: 1
+  spares: 0
   station_inset_m: 15
   spec:
+    cells: 6
+    capacity_mah: 10000
     cruise_speed_ms: 8
     patrol_alt_m: 45
-    endurance_min: 32
-    reserve_pct: 22
-    charge_min: 45
+    endurance_min: 26
+    handoff_pct: 32
+    return_pct: 22
+    land_reserve_pct: 12
+    charge_min: 60
   drones:
   - id: sa-1
     type: sim
@@ -152,6 +156,12 @@ fleet:
   - id: sa-6
     type: sim
     pad: [30.2664086, -97.7430792]
+  - id: sa-7
+    type: sim
+    pad: [30.2664086, -97.7430375]
+  - id: sa-8
+    type: sim
+    pad: [30.2664086, -97.7431625]
 profiles:
 - type: perimeter
   name: pool-after-hours
@@ -189,6 +199,17 @@ profiles:
     - [30.2663456, -97.7427876]
     - [30.2665255, -97.7427876]
     - [30.2665255, -97.7434124]
+cameras:
+- name: garage-tapo
+  source: rtsp://${TAPO_USER}:${TAPO_PASS}@192.168.1.50:554/stream2
+  position: [30.2663187, -97.7431]
+  height_m: 4
+  heading_deg: 0
+  pitch_down_deg: 30
+  hfov_deg: 100
+  vfov_deg: 55
+  mask_outside_site: true
+  outside_margin_m: 5
 notifications:
   cooldown_s: 120
   escalate_after_s: 90

@@ -26,6 +26,7 @@ shieldair/
     profiles.py          perimeter intrusion, unauthorized vehicles, crowd density / surge, loitering
     pipeline.py          frame -> privacy mask -> detector -> georeference -> profiles
     yolo.py              Ultralytics YOLOv8 + ByteTrack (optional dependency, lazy import)
+    live.py              video file / RTSP / webcam input, live masking, annotated masked output
   fleet/                 N-drone orchestration
     coverage.py          how many continuous stations N drones can hold; station patrol loops
     rotation.py          shift timetable + relief choice (battery first, then least flown)
@@ -34,7 +35,8 @@ shieldair/
   notifications/         alert routing, dedup, escalation, signed HTTPS webhooks
   config.py              site YAML -> objects (secrets only from env vars)
   service.py             the one module that wires the packages together
-configs/                 example sites: apartment, warehouse, event
+config/site_profile.yaml documented template of every site field
+config/examples/         complete apartment, warehouse and event sites
 tests/                   pytest suite
 ```
 
@@ -44,9 +46,20 @@ Dependencies only point "down": `flight`, `privacy`, `vision` and `notifications
 ## Fleet size is N
 
 Nothing assumes four drones. Holding one station continuously takes
-`(flight + charge) / (flight - 2 * transit)` drones, so N drones (minus spares) hold
-`floor((N - spares) / that)` stations. With the example spec, 3 drones hold one station, 6 hold
-two, 20 hold six. `python -m shieldair plan <config>` prints the shift timetable and coverage.
+`(airborne per sortie + charge) / (on-station time per sortie)` drones, so N drones (minus spares)
+hold `floor((N - spares) / that)` stations. Charging decides most of it: with the 6S defaults one
+station needs about 6 drones on 60-minute pad charging, or about 2 with 10-minute pack swaps.
+`python -m shieldair plan <config>` prints the shift timetable and coverage.
+
+## Battery (6S)
+
+Defaults match the ShieldAir 6S platform (10 Ah LiPo, ~26 min to empty at patrol cruise; measure
+yours and set `endurance_min`). The relief is launched at **32 %** (`handoff_pct`, 30-35) and a
+drone heads home at **22 %** (`return_pct`, 20-25). Both are floors: a drone far from its pad,
+in a headwind or on a hot pack calls its relief and turns home earlier. If the autopilot reports
+no percentage, the pack voltage is used. `python -m shieldair check` prints matching ArduPilot
+`BATT_*` failsafe values (BATT_LOW at 21.0 V / 18 %), set below ShieldAir's levels, so the ground
+station always brings drones home along the corridors first.
 
 ## Privacy and safety for populated sites
 
@@ -74,11 +87,32 @@ be configured on every airframe. This software adds to them.
 ```bash
 pip install -r requirements.txt pytest
 python -m pytest                                     # full suite, no hardware or GPU needed
-python -m shieldair check configs/warehouse.example.yaml
-python -m shieldair plan  configs/apartment.example.yaml --hours 8
-python -m shieldair sim   configs/event.example.yaml --minutes 120
-pip install ultralytics lap opencv-python-headless  # ground-station inference
+python -m shieldair check config/site_profile.yaml   # validate a site, coverage, ArduPilot BATT_* values
+python -m shieldair plan  config/examples/apartment.yaml --hours 8
+python -m shieldair sim   config/examples/event.yaml --minutes 120
 ```
+
+New site: copy `config/site_profile.yaml` (every field is documented there), edit, run `check`.
+Unknown keys are rejected, so typos fail loudly.
+
+## Testing the detector on video or a Tapo camera
+
+```bash
+pip install ultralytics lap opencv-python-headless
+# recorded clip, no site: detections only, written to a masked/annotated video
+python -m shieldair detect --source clip.mp4 --out checked.mp4
+# a camera from the site profile, live preview (q to quit), events as JSON lines
+export TAPO_USER=... TAPO_PASS=...      # Tapo app > Advanced Settings > Camera Account
+python -m shieldair detect config/site_profile.yaml --camera garage-tapo --show --events events.jsonl
+# thermal footage with its own weights, every 2nd frame, at a given local hour
+python -m shieldair detect site.yaml --source night.mp4 --sensor thermal --thermal-model thermal.pt --every 2 --hour 23
+```
+
+Privacy masks are applied to every frame before the model sees it: projected window / balcony
+facades, the camera's fixed `image_masks`, and (with `mask_outside_site`) everything whose line
+of sight leaves the property, sky included. The preview and the output video only ever show the
+masked frame. Tapo RTSP paths are `/stream1` (main) and `/stream2` (sub stream, lighter on CPU).
+Camera passwords come from `${ENV}` variables and are never printed.
 
 Numbers marked GUESS in the code (endurance, charge time, crowd density levels, dwell times) need
 tuning with logged flights and site footage before field use.

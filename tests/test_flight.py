@@ -33,7 +33,7 @@ def test_sim_battery_failsafe_is_external_rtl():
     v = SimVehicle(*ORIGIN)
     v.set_mode("GUIDED"), v.arm(), v.takeoff(30)
     fly(v, 12)
-    v.set_battery(19.0)
+    v.set_battery(17.0)
     fly(v, 1)
     t = v.telemetry()
     assert t.mode == "RTL" and t.mode_source == "external"
@@ -60,11 +60,38 @@ def test_energy_thresholds_grow_with_distance_wind_and_heat():
     far = energy.thresholds((2000, 0), (2000, 0), (0, 0), spec)
     windy = energy.thresholds((2000, 0), (2000, 0), (0, 0), spec, wind_speed_ms=8, wind_from_deg=270)
     hot = energy.thresholds((2000, 0), (2000, 0), (0, 0), spec, battery_temp_c=55)
-    assert near.must_leave_pct >= spec.reserve_pct
     assert far.must_leave_pct > near.must_leave_pct
     assert windy.must_leave_pct > far.must_leave_pct
     assert hot.must_leave_pct > far.must_leave_pct
     assert far.call_relief_pct > far.must_leave_pct
+
+
+def test_6s_defaults_and_fixed_levels():
+    spec = DroneSpec()
+    assert spec.cells == 6 and 30 <= spec.handoff_pct <= 35 and 20 <= spec.return_pct <= 25
+    near = energy.thresholds((20, 0), (20, 0), (0, 0), spec)
+    assert near.must_leave_pct == spec.return_pct          # close to the pad: the fixed floors apply
+    assert near.call_relief_pct == spec.handoff_pct
+    far = energy.thresholds((4000, 0), (4000, 0), (0, 0), spec)
+    assert far.must_leave_pct > spec.return_pct and far.call_relief_pct > spec.handoff_pct
+
+
+@pytest.mark.parametrize("kw", [dict(return_pct=40), dict(handoff_pct=20), dict(land_reserve_pct=25),
+                                dict(launch_min_pct=30), dict(cells=0)])
+def test_spec_rejects_inconsistent_levels(kw):
+    with pytest.raises(ValueError):
+        DroneSpec(**kw)
+
+
+def test_voltage_fallback_and_ardupilot_params():
+    assert energy.pct_from_voltage(25.2, 6) == 100
+    assert energy.pct_from_voltage(3.77 * 6, 6) == pytest.approx(30)
+    assert energy.pct_from_voltage(3.0 * 6, 6) == 0
+    assert energy.pct_from_voltage(None) is None
+    assert energy.battery_pct(55.0, 19.0, DroneSpec()) == 55.0
+    p = energy.ardupilot_battery_params(DroneSpec())
+    assert p["BATT_LOW_VOLT"] == 21.0 and p["BATT_CRT_VOLT"] == 19.8
+    assert p["BATT_LOW_MAH"] < DroneSpec().capacity_mah * DroneSpec().return_pct / 100
 
 
 def test_launch_blockers():

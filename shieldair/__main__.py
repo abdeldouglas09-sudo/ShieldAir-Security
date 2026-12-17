@@ -1,8 +1,10 @@
-"""Command line: validate a site config, print its plan, or run it in simulation.
+"""Command line.
 
-    python -m shieldair check configs/apartment.example.yaml
-    python -m shieldair plan  configs/apartment.example.yaml --hours 8
-    python -m shieldair sim   configs/apartment.example.yaml --minutes 120 --hour 14
+    python -m shieldair check  config/site_profile.yaml        validate, print coverage + ArduPilot battery params
+    python -m shieldair plan   config/site_profile.yaml --hours 8
+    python -m shieldair sim    config/examples/apartment.yaml --minutes 120 --hour 14
+    python -m shieldair detect config/site_profile.yaml --camera gate-tapo --show
+    python -m shieldair detect --source clip.mp4 --out masked.mp4      (no site: detections only)
 """
 
 from __future__ import annotations
@@ -10,24 +12,52 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from .config import ConfigError, load_site
+from .config import ConfigError, SiteConfig, load_site
+from .flight.energy import ardupilot_battery_params
 from .fleet.coverage import plan_coverage
 from .fleet.rotation import build_shift_plan
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="shieldair")
-    ap.add_argument("command", choices=["check", "plan", "sim"])
-    ap.add_argument("config")
-    ap.add_argument("--hours", type=float, default=8.0, help="shift length for `plan`")
-    ap.add_argument("--minutes", type=float, default=90.0, help="simulated minutes for `sim`")
-    ap.add_argument("--hour", type=float, default=14.0, help="local hour of day for `sim`")
     ap.add_argument("-v", "--verbose", action="store_true")
-    a = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name in ("check", "plan", "sim"):
+        sp = sub.add_parser(name)
+        sp.add_argument("config")
+        if name == "plan":
+            sp.add_argument("--hours", type=float, default=8.0, help="shift length")
+        if name == "sim":
+            sp.add_argument("--minutes", type=float, default=90.0, help="simulated minutes")
+            sp.add_argument("--hour", type=float, default=14.0, help="local hour of day")
+    d = sub.add_parser("detect", help="run the security detector on a video file or RTSP stream")
+    d.add_argument("config", nargs="?", help="site profile (masks, profiles, cameras)")
+    d.add_argument("--camera", help="camera name from the site profile's cameras: section")
+    d.add_argument("--source", help="video file, rtsp://... URL (${ENV} allowed) or webcam index; overrides --camera")
+    d.add_argument("--model", default="yolov8n.pt", help="YOLOv8 weights for RGB")
+    d.add_argument("--thermal-model", help="separate weights for thermal video")
+    d.add_argument("--sensor", choices=["rgb", "thermal"], help="default: the camera's sensor, else rgb")
+    d.add_argument("--conf", type=float, default=0.25)
+    d.add_argument("--imgsz", type=int, default=960)
+    d.add_argument("--device", help="cpu, 0, cuda:0, mps ...")
+    d.add_argument("--every", type=int, default=1, help="process every Nth frame (files)")
+    d.add_argument("--max-frames", type=int)
+    d.add_argument("--out", help="write the annotated, privacy-masked video here (.mp4)")
+    d.add_argument("--events", help="also append events as JSON lines to this file")
+    d.add_argument("--show", action="store_true", help="preview window (masked); q / Esc to quit")
+    d.add_argument("--hour", type=float, help="local hour for armed / quiet hours (default: now in site timezone)")
+    return ap
 
+
+def main(argv: list[str] | None = None) -> int:
+    a = _parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
     try:
+        if a.command == "detect":
+            return _detect(a)
         cfg = load_site(a.config)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
@@ -36,35 +66,44 @@ def main(argv: list[str] | None = None) -> int:
     print(f"site {cfg.name} ({cfg.site_type}): {len(cfg.drones)} drones, {cov.drones_per_station} drones per "
           f"continuous station -> {cov.continuous_stations} continuous station(s)"
           f"{' (intermittent coverage only)' if cov.intermittent else ''}")
+    s = cfg.spec
+    print(f"battery: {s.cells}S {s.capacity_mah:.0f} mAh, handoff {s.handoff_pct:.0f}%, return {s.return_pct:.0f}%, "
+          f"land reserve {s.land_reserve_pct:.0f}%, ~{s.usable_flight_min:.1f} min airborne per sortie")
     if a.command == "check":
+        print("ArduPilot battery failsafe (below ShieldAir's levels):")
+        for k, v in ardupilot_battery_params(s).items():
+            print(f"  {k} = {v:g}")
+        for c in cfg.cameras:
+            print(f"camera {c.name}: {c.sensor}, {'pose set' if c.pose else 'no pose'}, "
+                  f"{'privacy masked' if c.masker else 'NO privacy mask'}")
         return 0
 
     from .service import build_stations    # imports the flight stack
 
-    stations = build_stations(cfg, a.hour)
-    print("stations:", ", ".join(f"{s.name} ({len(s.loop)} pts)" for s in stations) or "none")
+    stations = build_stations(cfg, getattr(a, "hour", None))
+    print("stations:", ", ".join(f"{st.name} ({len(st.loop)} pts)" for st in stations) or "none")
     if a.command == "plan":
-        plan = build_shift_plan([d.id for d in cfg.drones], [s.name for s in stations], cfg.spec,
+        plan = build_shift_plan([d.id for d in cfg.drones], [st.name for st in stations], cfg.spec,
                                 start_s=0, end_s=a.hours * 3600)
-        for s in plan.sorties:
-            print(f"  {s.drone:>8} -> {s.station:<14} launch {s.launch_s / 60:6.1f} min, "
-                  f"on station {s.on_station_s / 60:6.1f}-{s.leave_s / 60:6.1f} min")
+        for so in plan.sorties:
+            print(f"  {so.drone:>8} -> {so.station:<14} launch {so.launch_s / 60:6.1f} min, "
+                  f"on station {so.on_station_s / 60:6.1f}-{so.leave_s / 60:6.1f} min")
         for st in stations:
             print(f"  coverage {st.name}: {plan.coverage(st.name) * 100:.1f}%")
         return 0
+    return _sim(cfg, a)
 
+
+def _sim(cfg: SiteConfig, a) -> int:
     from .notifications.channels import MemoryChannel
-    from .service import SecurityOperations
+    from .service import SecurityOperations, build_vehicles
 
-    sink = MemoryChannel("memory")
     if any(d.type != "sim" for d in cfg.drones):
         print("sim needs a config whose drones are all type: sim", file=sys.stderr)
         return 2
-    from .service import build_vehicles
-
+    sink = MemoryChannel("memory")
     ops = SecurityOperations(cfg, channels=[sink], vehicles=build_vehicles(cfg, local_hour=lambda: a.hour))
-    dt = 1.0
-    t = 0.0
+    t, dt = 0.0, 1.0
     while t < a.minutes * 60:
         for v in ops.vehicles.values():
             v.step(dt)
@@ -72,12 +111,75 @@ def main(argv: list[str] | None = None) -> int:
         t += dt
         if int(t) % 600 == 0:
             st = ops.fleet.status()
-            print(f"t={t / 60:5.0f} min  uncovered={st['uncovered']}  " +
-                  " ".join(f"{d['id']}:{d['state']}" for d in st["drones"]))
+            print(f"t={t / 60:5.0f} min  uncovered={st['uncovered']}  "
+                  + " ".join(f"{d['id']}:{d['state']}" for d in st["drones"]))
     print(f"alerts: {len(ops.router.alerts)}")
     for al in ops.router.alerts.values():
         print(f"  [{al.severity.name}] {al.kind} {al.zone}: {al.message} (x{al.occurrences})")
     return 0
+
+
+def _detect(a) -> int:
+    from .vision import live
+    from .vision.pipeline import VisionPipeline
+    from .vision.profiles import build_profiles
+    from .vision.yolo import YoloDetector
+
+    cfg = load_site(a.config) if a.config else None
+    cam = cfg.camera(a.camera) if (cfg and a.camera) else None
+    if a.camera and cfg is None:
+        raise ConfigError("--camera needs a site profile")
+    source = a.source or (cam.source if cam else None)
+    if not source:
+        raise ConfigError("give --source, or a site profile and --camera")
+    sensor = a.sensor or (cam.sensor if cam else "rgb")
+    pose = cam.pose if cam else None
+    masker = cam.masker if cam else (cfg.masker if cfg else None)
+    profiles = build_profiles(cfg.profiles_raw, cfg.frame) if cfg else []
+    if masker is None:
+        print("warning: no privacy masks configured for this source", file=sys.stderr)
+    if profiles and pose is None:
+        print("warning: no camera pose: detections cannot be placed on the site map, zone profiles stay quiet",
+              file=sys.stderr)
+    weights = {"rgb": a.model, "thermal": a.thermal_model or a.model}
+    detector = YoloDetector(weights, conf=a.conf, imgsz=a.imgsz, device=a.device)
+    pipeline = VisionPipeline(detector, profiles, masker=masker, drone_id=cam.name if cam else None)
+
+    tz = ZoneInfo(cfg.timezone) if cfg else None
+
+    def hour():
+        if a.hour is not None:
+            return a.hour
+        n = datetime.now(tz)
+        return n.hour + n.minute / 60
+
+    try:
+        src = live.FrameSource(source)
+    except KeyError as exc:
+        raise ConfigError(str(exc)) from exc
+    print(f"source {src.label} ({sensor}), model {weights[sensor]}", file=sys.stderr)
+    sink = live.VideoSink(a.out, 0) if a.out else None
+    stats = live.run_detection(src, pipeline, pose, sensor=sensor, every=a.every, max_frames=a.max_frames,
+                               hour=hour, sink=_SinkFps(sink, src, a.every) if sink else None, show=a.show,
+                               on_event=live.jsonl_writer(a.events))
+    print(f"frames {stats.frames}, processed {stats.processed} ({stats.fps:.1f}/s), detections {stats.detections}, "
+          f"dropped as private {stats.dropped_private}, events {stats.events} {stats.by_kind}", file=sys.stderr)
+    return 0
+
+
+class _SinkFps:
+    """Opens the output video at the source's real frame rate (known only once it is read)."""
+
+    def __init__(self, sink, src, every: int):
+        self.sink, self.src, self.every = sink, src, max(1, every)
+
+    def write(self, img) -> None:
+        if not self.sink.fps:
+            self.sink.fps = (self.src.fps or 15.0) / self.every
+        self.sink.write(img)
+
+    def close(self) -> None:
+        self.sink.close()
 
 
 if __name__ == "__main__":

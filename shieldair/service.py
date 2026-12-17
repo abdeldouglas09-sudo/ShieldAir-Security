@@ -45,7 +45,7 @@ def build_vehicles(cfg: SiteConfig, *, local_hour=None) -> dict[str, GuardedVehi
             lat, lon = cfg.frame.to_latlon(*(d.pad or (0.0, 0.0)))
             inner: Vehicle = SimVehicle(lat, lon, sysid=d.target_sysid, cruise_ms=cfg.spec.cruise_speed_ms,
                                         drain_pct_per_min=100.0 / cfg.spec.endurance_min,
-                                        charge_pct_per_min=(cfg.spec.launch_min_pct - cfg.spec.reserve_pct)
+                                        charge_pct_per_min=(cfg.spec.launch_min_pct - cfg.spec.return_pct)
                                         / max(cfg.spec.charge_min, 1.0))
         else:
             from .flight.mavlink import MavlinkVehicle     # needs pymavlink

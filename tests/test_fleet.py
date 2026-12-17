@@ -7,7 +7,7 @@ from shieldair.flight.energy import DroneSpec
 from shieldair.privacy.airspace import Airspace, Zone
 from tests.conftest import make_fleet, rect, run
 
-SPEC = DroneSpec(cruise_speed_ms=10, patrol_alt_m=40, endurance_min=30, reserve_pct=20, charge_min=30)
+SPEC = DroneSpec(cruise_speed_ms=10, patrol_alt_m=40, endurance_min=26, charge_min=30)
 
 
 # ── Coverage / rotation: scales with N, no fixed fleet size ───────────────────
@@ -27,10 +27,14 @@ def test_coverage_monotonic_spares_and_cap():
     assert plan_coverage(1, SPEC).intermittent
 
 
-@pytest.mark.parametrize("n,k", [(3, 1), (6, 2), (9, 3), (20, 6)])
-def test_shift_plan_full_coverage_with_enough_drones(n, k):
+@pytest.mark.parametrize("n", [4, 7, 10, 20, 45])
+def test_shift_plan_agrees_with_coverage_math(n):
+    k = plan_coverage(n, SPEC).continuous_stations
+    assert k >= 1
     ids = [f"d{i}" for i in range(n)]
     plan = build_shift_plan(ids, [f"s{j}" for j in range(k)], SPEC, start_s=0, end_s=8 * 3600)
+    # Only the initial climb-out may be uncovered: no gaps once the rotation runs.
+    assert all(a == 0 for _, a, _ in plan.gaps), plan.gaps[:3]
     for j in range(k):
         assert plan.coverage(f"s{j}") > 0.99
     flown = sorted(plan.flight_s.values())
@@ -63,7 +67,7 @@ def stations_for(k):
     return [Station(f"s{j}", [(-150 + 100 * j, 150), (-150 + 100 * j, 250)], priority=j) for j in range(k)]
 
 
-@pytest.mark.parametrize("n", [3, 5, 8])
+@pytest.mark.parametrize("n", [4, 7, 10])
 def test_continuous_coverage_with_battery_handover(frame, open_airspace, n):
     k = plan_coverage(n, SPEC).continuous_stations
     assert k >= 1

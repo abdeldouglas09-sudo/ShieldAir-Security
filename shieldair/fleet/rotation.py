@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..flight.energy import LAUNCH_OVERHEAD_S, DroneSpec
+from .coverage import sortie_overhead_s
 
 
 @dataclass
@@ -64,13 +65,18 @@ def build_shift_plan(drone_ids: list[str], stations: list[str], spec: DroneSpec,
     climb_s = spec.patrol_alt_m / max(spec.climb_ms, 0.1)
     descend_s = spec.patrol_alt_m / max(spec.descend_ms, 0.1)
     to_station = LAUNCH_OVERHEAD_S + climb_s + transit_s
-    duty_s = spec.usable_flight_min * 60 - to_station - transit_s - descend_s
+    duty_s = spec.usable_flight_min * 60 - sortie_overhead_s(spec, transit_s)
     if duty_s <= 0:
         raise ValueError("endurance too short for this transit")
     charge_s = spec.charge_min * 60
     # need[station] = time a fresh drone must be on station
     need = {s: start_s + to_station for s in stations}
     covered_until = {s: start_s for s in stations}
+    # Stagger the first relief of each station so the waves interleave: if every
+    # station is relieved at the same moment, the whole fleet cycles in lock-step
+    # and needs more drones than the steady-state rotation.
+    first = {s: True for s in stations}
+    stagger = {s: i * (duty_s - overlap_s) / len(stations) for i, s in enumerate(stations)}
     while True:
         open_ = [s for s in stations if need[s] < end_s]
         if not open_ or not drone_ids:
@@ -82,7 +88,8 @@ def build_shift_plan(drone_ids: list[str], stations: list[str], spec: DroneSpec,
         on = launch + to_station
         if on > covered_until[st] + 1e-6:
             plan.gaps.append((st, covered_until[st], min(on, end_s)))
-        leave = on + duty_s
+        leave = on + duty_s - (stagger[st] if first[st] else 0.0)
+        first[st] = False
         land = leave + transit_s + descend_s
         plan.sorties.append(Sortie(drone, st, launch, on, leave, land))
         plan.flight_s[drone] += land - launch

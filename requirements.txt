@@ -2,7 +2,6 @@
 numpy>=1.26
 pyyaml>=6.0
 pymavlink>=2.4.41
-# Ground-station inference (optional; not needed for tests):
-# ultralytics>=8.3
-# lap>=0.5.12
-# opencv-python-headless>=4.10
+# Ground-station inference and `shieldair detect` (optional for the core):
+#   pip install ultralytics lap opencv-python-headless
+# Tests use OpenCV for the video tests when it is installed; YOLO is faked.

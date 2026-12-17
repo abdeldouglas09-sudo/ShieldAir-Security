@@ -29,8 +29,9 @@ class SimVehicle(Vehicle):
     CLIMB_MS = 3.0
     DESCEND_MS = 1.5
     RTL_ALT_M = 30.0
-    BATT_LOW_PCT = 20.0
-    BATT_CRT_PCT = 10.0
+    # Onboard failsafe below ShieldAir's return level (see energy.ardupilot_battery_params).
+    BATT_LOW_PCT = 18.0
+    BATT_CRT_PCT = 6.0
 
     def __init__(self, home_lat: float, home_lon: float, *, sysid: int | None = None,
                  drain_pct_per_min: float = 3.0, charge_pct_per_min: float = 4.0,

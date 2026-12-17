@@ -55,6 +55,7 @@ class Slot:
     relieving: str | None = None          # slot id this drone is replacing
     relief: str | None = None             # slot id coming to replace this one
     relief_wanted: bool = False           # battery reached the call-relief level
+    early_handoff_pct: float | None = None  # first-sortie stagger (see _assign)
     route: list[XY] = field(default_factory=list)
     purpose: str = ""                     # what the route leads to: station | investigate | home
     patrol_idx: int = 0
@@ -91,6 +92,7 @@ class FleetOrchestrator:
         homes = homes or {}
         self.slots = {i: Slot(i, v, homes.get(i, (0.0, 0.0))) for i, v in vehicles.items()}
         self.events: list[dict] = []
+        self._cold_start = True
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -117,7 +119,7 @@ class FleetOrchestrator:
             if s.state in ("on_station", "transit") and s.purpose in ("station", "investigate"):
                 pos = self._pos(s)
                 th = self._thresholds(s, pos, point)
-                if (t.battery_pct or 0) < th.call_relief_pct + 10:
+                if (energy.battery_pct(t.battery_pct, t.voltage_v, self.spec) or 0) < th.call_relief_pct + 10:
                     continue
                 cost = dist(pos, point)
             elif s.state == "ground" and self._ready(s):
@@ -151,6 +153,8 @@ class FleetOrchestrator:
         for s in self.slots.values():
             self._update(s, now, hour)
         self._assign(now, hour)
+        if not self.uncovered():
+            self._cold_start = False
 
     # ── Per-drone state machine ───────────────────────────────────────────────
 
@@ -257,13 +261,15 @@ class FleetOrchestrator:
     def _battery_check(self, s: Slot, t, pos: XY, now: float, hour: float | None) -> bool:
         st = self._station(s.station)
         th = self._thresholds(s, pos, st.entry if st else pos)
-        batt = t.battery_pct if t.battery_pct is not None else 0.0
+        b = energy.battery_pct(t.battery_pct, t.voltage_v, self.spec)
+        batt = b if b is not None else 0.0      # unknown charge: treat as empty and bring it home
         if batt <= th.must_leave_pct:
             if st is not None and s.relief is None:
                 self._emit("station_uncovered", "high", s.id, f"{st.name} left without relief (battery {batt:.0f}%)")
             self._go_home(s, now, hour)
             return True
-        if s.state == "on_station" and s.relief is None and batt <= th.call_relief_pct:
+        call = max(th.call_relief_pct, s.early_handoff_pct or 0.0)
+        if s.state == "on_station" and s.relief is None and batt <= call:
             s.relief_wanted = True
         return False
 
@@ -278,13 +284,19 @@ class FleetOrchestrator:
     # ── Fleet-level assignment ────────────────────────────────────────────────
 
     def _assign(self, now: float, hour: float | None) -> None:
-        for st in self.stations:
+        k = len(self.stations)
+        for j, st in enumerate(self.stations):
             holder = self._holder(st.name)
             if holder is None:
                 drone = self._pick(exclude=set())
                 if drone is None:
                     continue
                 drone.station = st.name
+                # Cold start: stagger the first handoffs across stations so reliefs
+                # interleave instead of the whole fleet cycling in lock-step.
+                if self._cold_start and k > 1:
+                    band = self.spec.launch_min_pct - self.spec.handoff_pct
+                    drone.early_handoff_pct = self.spec.handoff_pct + band * j / k
                 self._launch(drone, now, purpose="station")
                 continue
             h = self.slots[holder]
@@ -298,7 +310,7 @@ class FleetOrchestrator:
                 self._launch(drone, now, purpose="station")
 
     def _pick(self, exclude: set[str]) -> Slot | None:
-        cands = [DroneReadiness(s.id, s.vehicle.telemetry().battery_pct or 0.0, self._ready(s), s.flight_s)
+        cands = [DroneReadiness(s.id, self._battery(s), self._ready(s), s.flight_s)
                  for s in self.slots.values() if s.id not in exclude and s.state == "ground"]
         pid = pick_relief(cands)
         return self.slots[pid] if pid else None
@@ -306,7 +318,12 @@ class FleetOrchestrator:
     def _ready(self, s: Slot) -> bool:
         t = s.vehicle.telemetry()
         return (s.state == "ground" and t.connected and not t.armed
-                and not energy.launch_blockers(self.spec, t.battery_pct, t.battery_temp_c))
+                and not energy.launch_blockers(self.spec, self._battery(s), t.battery_temp_c))
+
+    def _battery(self, s: Slot) -> float:
+        t = s.vehicle.telemetry()
+        b = energy.battery_pct(t.battery_pct, t.voltage_v, self.spec)
+        return b if b is not None else 0.0
 
     def _holder(self, station: str) -> str | None:
         """Drone currently responsible for a station (excluding reliefs still en route)."""
@@ -427,6 +444,8 @@ class FleetOrchestrator:
             log.info("drone %s: %s -> %s %s", s.id, s.state, state, note)
             if state != "on_station":
                 s.relief_wanted = False
+            if state in ("returning", "ground", "lost", "pilot", "fault"):
+                s.early_handoff_pct = None
         s.state, s.since, s.note = state, now, note
 
     def _emit(self, kind: str, severity: str, drone: str | None, message: str) -> None:

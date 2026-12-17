@@ -28,7 +28,7 @@ import yaml
 from .flight.energy import DroneSpec
 from .geo import XY, LocalFrame
 from .privacy.airspace import Airspace, Zone, ZoneKind
-from .privacy.masking import FacadeMask, PrivacyMasker
+from .privacy.masking import CameraPose, FacadeMask, PrivacyMasker
 from .vision.profiles import DetectionProfile, build_profiles
 
 SITE_TYPES = ("apartment", "warehouse", "event")
@@ -83,6 +83,13 @@ class SiteConfig:
     stations: list[dict] = field(default_factory=list)   # explicit station routes (local frame)
     notifications: dict = field(default_factory=dict)
     timezone: str = "UTC"
+    cameras: list["CameraConfig"] = field(default_factory=list)
+
+    def camera(self, name: str) -> "CameraConfig":
+        for c in self.cameras:
+            if c.name == name:
+                return c
+        raise ConfigError(f"no camera named {name!r} (have: {', '.join(c.name for c in self.cameras) or 'none'})")
 
 
 def _req(d: dict, key: str, where: str):
@@ -108,11 +115,131 @@ def _poly(frame: LocalFrame, pts, where: str) -> list[XY]:
 
 
 def _spec(raw: dict) -> DroneSpec:
-    names = {f.name for f in dataclasses.fields(DroneSpec)}
-    unknown = set(raw) - names
-    if unknown:
-        raise ConfigError(f"fleet.spec: unknown keys {sorted(unknown)}")
-    return DroneSpec(**raw)
+    try:
+        return DroneSpec(**raw)
+    except ValueError as exc:
+        raise ConfigError(f"fleet.spec: {exc}") from exc
+
+
+# Every key the loader understands, per section. Unknown keys are rejected so a
+# typo ("standof_m") fails loudly instead of silently using a default. Keep in
+# sync with config/site_profile.yaml (a test checks they match).
+SCHEMA: dict[str, set[str]] = {
+    "": {"site", "airspace", "privacy", "fleet", "profiles", "cameras", "notifications"},
+    "site": {"name", "type", "timezone", "home", "boundary"},
+    "airspace": {"min_alt_m", "max_alt_m", "geofence_margin_m", "corridor_required", "crowd_standoff_m", "zones",
+                 "transit_nodes"},
+    "airspace.zones[]": {"name", "kind", "polygon", "standoff_m", "min_alt_m", "quiet_hours"},
+    "privacy": {"facades", "margin_px", "drop_overlap", "allow_no_facades"},
+    "privacy.facades[]": {"name", "a", "b", "bottom_m", "top_m"},
+    "fleet": {"spec", "drones", "spares", "max_stations", "station_inset_m", "stations", "max_speed_ms"},
+    "fleet.spec": {f.name for f in dataclasses.fields(DroneSpec)},
+    "fleet.drones[]": {"id", "type", "connection", "baud", "target_sysid", "signing_key_env", "require_signing", "pad"},
+    "fleet.stations[]": {"name", "route", "priority"},
+    "cameras[]": {"name", "source", "sensor", "position", "height_m", "heading_deg", "pitch_down_deg", "hfov_deg",
+                  "vfov_deg", "mask_outside_site", "outside_margin_m", "mask_sky", "image_masks"},
+    "notifications": {"cooldown_s", "escalate_after_s", "channels", "routes", "escalation_channels"},
+    "notifications.channels[]": {"name", "type", "url", "secret_env"},
+    "notifications.routes[]": {"channels", "min_severity", "kinds"},
+}
+PROFILE_KEYS: dict[str, set[str]] = {
+    "perimeter": {"type", "name", "polygon", "approach_buffer_m", "armed_hours", "include_vehicles", "min_confidence"},
+    "vehicle": {"type", "name", "zones", "min_dwell_s", "allowed_hours", "min_confidence"},
+    "crowd": {"type", "name", "zones", "warn_density", "critical_density", "surge_ratio", "surge_window_s",
+              "surge_min_count", "min_confidence"},
+    "loitering": {"type", "name", "zones", "dwell_s", "radius_m", "active_hours", "min_confidence"},
+}
+
+
+def validate_keys(raw: dict) -> None:
+    """Raise ConfigError on any key the loader does not know."""
+    def check(d, section: str, where: str) -> None:
+        if not isinstance(d, dict):
+            raise ConfigError(f"{where or 'config'}: expected a mapping")
+        unknown = set(d) - SCHEMA[section]
+        if unknown:
+            raise ConfigError(f"{where or 'config'}: unknown keys {sorted(unknown)}")
+
+    def items(d, key: str, where: str) -> list:
+        v = d.get(key) or []
+        if not isinstance(v, list):
+            raise ConfigError(f"{where}.{key}: expected a list")
+        return v
+
+    check(raw, "", "")
+    for sec in ("site", "airspace", "privacy", "fleet", "notifications"):
+        if raw.get(sec) is not None:
+            check(raw[sec], sec, sec)
+    for i, z in enumerate(items(raw.get("airspace") or {}, "zones", "airspace")):
+        check(z, "airspace.zones[]", f"airspace.zones[{i}]")
+    for i, f in enumerate(items(raw.get("privacy") or {}, "facades", "privacy")):
+        check(f, "privacy.facades[]", f"privacy.facades[{i}]")
+    fleet = raw.get("fleet") or {}
+    if fleet.get("spec") is not None:
+        check(fleet["spec"], "fleet.spec", "fleet.spec")
+    for key in ("drones", "stations"):
+        for i, d in enumerate(items(fleet, key, "fleet")):
+            check(d, f"fleet.{key}[]", f"fleet.{key}[{i}]")
+    for i, c in enumerate(items(raw, "cameras", "config")):
+        check(c, "cameras[]", f"cameras[{i}]")
+    n = raw.get("notifications") or {}
+    for key in ("channels", "routes"):
+        for i, c in enumerate(items(n, key, "notifications")):
+            check(c, f"notifications.{key}[]", f"notifications.{key}[{i}]")
+    for i, p in enumerate(items(raw, "profiles", "config")):
+        kind = p.get("type") if isinstance(p, dict) else None
+        if kind not in PROFILE_KEYS:
+            raise ConfigError(f"profiles[{i}]: type must be one of {sorted(PROFILE_KEYS)}")
+        unknown = set(p) - PROFILE_KEYS[kind]
+        if unknown:
+            raise ConfigError(f"profiles[{i}] ({kind}): unknown keys {sorted(unknown)}")
+
+
+@dataclass
+class CameraConfig:
+    """A fixed camera (e.g. a Tapo on a light pole) or a named video source."""
+
+    name: str
+    source: str                     # file path, rtsp:// URL (may contain ${ENV_VAR}), or webcam index
+    sensor: str
+    pose: CameraPose | None
+    masker: PrivacyMasker | None
+
+
+def _cameras(raw: list, frame: LocalFrame, boundary: list[XY], site_masker: PrivacyMasker | None) -> list[CameraConfig]:
+    out = []
+    for i, c in enumerate(raw):
+        where = f"cameras[{i}]"
+        name = str(_req(c, "name", where))
+        sensor = str(c.get("sensor", "rgb"))
+        if sensor not in ("rgb", "thermal"):
+            raise ConfigError(f"{where}: sensor must be rgb or thermal")
+        pose = None
+        if c.get("position") is not None:
+            x, y = frame.to_xy(*_latlon(c["position"], where))
+            pose = CameraPose(x, y, float(_req(c, "height_m", where)), float(_req(c, "heading_deg", where)),
+                              float(_req(c, "pitch_down_deg", where)), float(c.get("hfov_deg", 100.0)),
+                              float(c.get("vfov_deg", 55.0)))
+        image_masks = []
+        for j, poly in enumerate(c.get("image_masks", []) or []):
+            pts = [(float(u), float(v)) for u, v in poly]
+            if len(pts) < 3 or not all(0 <= u <= 1 and 0 <= v <= 1 for u, v in pts):
+                raise ConfigError(f"{where}.image_masks[{j}]: needs 3+ [u, v] points in 0..1")
+            image_masks.append(pts)
+        outside = bool(c.get("mask_outside_site", True))
+        if outside and pose is None:
+            raise ConfigError(f"{where}: mask_outside_site needs position, height_m, heading_deg and pitch_down_deg "
+                              "(or set mask_outside_site: false)")
+        base = site_masker or PrivacyMasker([])
+        masker = base.with_camera(image_masks=image_masks, watch_area=boundary if outside else None,
+                                  watch_margin_m=float(c.get("outside_margin_m", 10.0)),
+                                  mask_sky=bool(c.get("mask_sky", True)))
+        if not (masker.facades or masker.image_masks or masker.watch_area):
+            masker = None
+        out.append(CameraConfig(name, str(_req(c, "source", where)), sensor, pose, masker))
+    if len({c.name for c in out}) != len(out):
+        raise ConfigError("duplicate camera names")
+    return out
 
 
 def load_site(source: str | Path | dict) -> SiteConfig:
@@ -130,6 +257,7 @@ def load_site(source: str | Path | dict) -> SiteConfig:
 
 
 def _build(raw: dict) -> SiteConfig:
+    validate_keys(raw)
     site = _req(raw, "site", "config")
     name = str(_req(site, "name", "site"))
     stype = str(site.get("type", "warehouse"))
@@ -177,7 +305,8 @@ def _build(raw: dict) -> SiteConfig:
     if stype == "apartment" and not facades and not priv.get("allow_no_facades", False):
         raise ConfigError("apartment sites need privacy.facades (windows / balconies to mask); "
                           "set privacy.allow_no_facades: true to override")
-    masker = PrivacyMasker(facades, margin_px=float(priv.get("margin_px", 12.0))) if facades else None
+    masker = PrivacyMasker(facades, margin_px=float(priv.get("margin_px", 12.0)),
+                           drop_overlap=float(priv.get("drop_overlap", 0.5))) if facades else None
 
     fleet = raw.get("fleet", {}) or {}
     spec = _spec(fleet.get("spec", {}) or {})
@@ -215,4 +344,5 @@ def _build(raw: dict) -> SiteConfig:
         spares=int(fleet.get("spares", 0)), max_stations=fleet.get("max_stations"),
         station_inset_m=float(fleet.get("station_inset_m", 15.0)), stations=stations,
         notifications=raw.get("notifications", {}) or {}, timezone=str(site.get("timezone", "UTC")),
+        cameras=_cameras(raw.get("cameras", []) or [], frame, boundary, masker),
     )

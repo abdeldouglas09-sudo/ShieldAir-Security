@@ -13,24 +13,24 @@ from shieldair.privacy.masking import CameraPose
 from shieldair.service import SecurityOperations, build_stations, build_vehicles
 from shieldair.vision.detection import Detection, Severity
 
-CONFIGS = Path(__file__).resolve().parent.parent / "configs"
+CONFIGS = Path(__file__).resolve().parent.parent / "config" / "examples"
 
 
 @pytest.mark.parametrize("name", ["apartment", "warehouse", "event"])
 def test_example_configs_load(name):
-    cfg = load_site(CONFIGS / f"{name}.example.yaml")
+    cfg = load_site(CONFIGS / f"{name}.yaml")
     assert cfg.site_type == name and cfg.drones and cfg.profiles
 
 
 def test_site_type_defaults():
-    apt = load_site(CONFIGS / "apartment.example.yaml")
+    apt = load_site(CONFIGS / "apartment.yaml")
     assert apt.airspace.corridor_required and apt.max_speed_ms == 8 and apt.masker is not None
-    wh = load_site(CONFIGS / "warehouse.example.yaml")
+    wh = load_site(CONFIGS / "warehouse.yaml")
     assert not wh.airspace.corridor_required and len(wh.drones) == 8
 
 
 def test_event_crowd_zones_become_no_fly():
-    cfg = load_site(CONFIGS / "event.example.yaml")
+    cfg = load_site(CONFIGS / "event.yaml")
     crowd = [z for z in cfg.airspace.zones if z.name.startswith("crowd:")]
     assert {z.name for z in crowd} == {"crowd:main-stage-pit", "crowd:north-gate"}
     assert all(z.kind is ZoneKind.NO_FLY and z.standoff_m == 15 for z in crowd)
@@ -39,7 +39,7 @@ def test_event_crowd_zones_become_no_fly():
 
 
 def raw(name):
-    return yaml.safe_load((CONFIGS / f"{name}.example.yaml").read_text())
+    return yaml.safe_load((CONFIGS / f"{name}.yaml").read_text())
 
 
 def test_apartment_requires_facades():
@@ -67,7 +67,7 @@ def test_invalid_configs_rejected(mutate, match):
 
 
 def test_signing_secret_comes_from_environment(monkeypatch):
-    cfg = load_site(CONFIGS / "warehouse.example.yaml")
+    cfg = load_site(CONFIGS / "warehouse.yaml")
     d = cfg.drones[0]
     monkeypatch.delenv(d.signing_key_env, raising=False)
     with pytest.raises(ConfigError):
@@ -85,11 +85,11 @@ def test_n_drone_fleet_from_config_is_not_capped_at_four():
 
 
 def test_cli_check_plan_sim(capsys):
-    assert main(["check", str(CONFIGS / "warehouse.example.yaml")]) == 0
-    assert main(["plan", str(CONFIGS / "apartment.example.yaml"), "--hours", "2"]) == 0
+    assert main(["check", str(CONFIGS / "warehouse.yaml")]) == 0
+    assert main(["plan", str(CONFIGS / "apartment.yaml"), "--hours", "2"]) == 0
     assert "coverage" in capsys.readouterr().out
-    assert main(["sim", str(CONFIGS / "apartment.example.yaml"), "--minutes", "30"]) == 0
-    assert main(["sim", str(CONFIGS / "warehouse.example.yaml")]) == 2       # real drones: no sim
+    assert main(["sim", str(CONFIGS / "apartment.yaml"), "--minutes", "30"]) == 0
+    assert main(["sim", str(CONFIGS / "warehouse.yaml")]) == 2       # real drones: no sim
 
 
 class ScriptedDetector:
@@ -101,7 +101,7 @@ class ScriptedDetector:
 
 
 def test_end_to_end_frame_to_alert_and_external_report():
-    cfg = load_site(CONFIGS / "warehouse.example.yaml")
+    cfg = load_site(CONFIGS / "warehouse.yaml")
     r = raw("warehouse")
     r["fleet"]["drones"] = [{"id": f"wh-{i}", "type": "sim"} for i in range(5)]
     cfg = load_site(r)

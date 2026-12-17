@@ -52,7 +52,7 @@ class VisionPipeline:
         h, w = frame.shape[:2]
         mask = None
         if self.masker is not None:
-            if pose is None:
+            if pose is None and self.masker.needs_pose:
                 # Unknown camera pose: we cannot tell where the windows are, so nothing is processed.
                 return FrameResult(np.zeros_like(frame), [], [], mask_fraction=1.0,
                                    notes=["camera pose unknown: frame fully masked"])
