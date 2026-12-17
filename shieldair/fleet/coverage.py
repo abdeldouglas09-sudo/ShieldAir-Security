@@ -1,12 +1,17 @@
 """Coverage planning: stations N drones can hold, and their patrol loops.
 
-Holding one station around the clock takes a cycle of flying and charging:
+Each sortie is airborne for U = spec.usable_flight_min (launch-ready charge down
+to the return level). Of that, launch, climb, transit out and back and the
+descent are overhead, and consecutive drones overlap on station for the
+handoff, so one sortie adds  d = U - overhead - overlap  of coverage. A drone
+is busy U + charge per sortie, so holding one station takes
 
-    drones_per_station = (flight + charge + 2 * transit) / (flight - 2 * transit)
+    drones_per_station = (U + charge) / d
 
-so N drones (minus spares kept for alert verification and faults) can hold
+and N drones (minus spares kept for alert checks and faults) hold
 floor((N - spares) / drones_per_station) stations continuously. With fewer
 drones than one station needs, the plan falls back to intermittent sorties.
+The same timing is used by rotation.build_shift_plan, so the two agree.
 """
 
 from __future__ import annotations
@@ -14,9 +19,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from ..flight.energy import DroneSpec
+from ..flight.energy import LAUNCH_OVERHEAD_S, DroneSpec
 from ..geo import XY, inset, perimeter_length, point_along
 from ..privacy.airspace import Airspace
+
+
+def sortie_overhead_s(spec: DroneSpec, transit_s: float) -> float:
+    """Airborne time per sortie that is not spent on station."""
+    return (LAUNCH_OVERHEAD_S + spec.patrol_alt_m / max(spec.climb_ms, 0.1)
+            + 2 * transit_s + spec.patrol_alt_m / max(spec.descend_ms, 0.1))
 
 
 @dataclass
@@ -32,14 +43,15 @@ class CoveragePlan:
         return max(self.continuous_stations, 1 if self.intermittent else 0)
 
 
-def plan_coverage(n_drones: int, spec: DroneSpec, *, spares: int = 0, transit_min: float = 1.0,
-                  max_stations: int | None = None) -> CoveragePlan:
+def plan_coverage(n_drones: int, spec: DroneSpec, *, spares: int = 0, transit_s: float = 60.0,
+                  overlap_s: float = 30.0, max_stations: int | None = None) -> CoveragePlan:
     if n_drones < 0 or spares < 0:
         raise ValueError("drone and spare counts must be >= 0")
-    flight = spec.usable_flight_min - 2 * transit_min
-    if flight <= 0:
+    usable_s = spec.usable_flight_min * 60
+    per_sortie = usable_s - sortie_overhead_s(spec, transit_s) - overlap_s
+    if per_sortie <= 0:
         raise ValueError("endurance too short to reach a station and return")
-    per_station = (spec.usable_flight_min + spec.charge_min) / flight
+    per_station = (usable_s + spec.charge_min * 60) / per_sortie
     usable = max(0, n_drones - spares)
     k = int(math.floor(usable / per_station + 1e-9))
     if max_stations is not None:

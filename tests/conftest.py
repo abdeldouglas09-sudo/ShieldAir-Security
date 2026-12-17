@@ -27,13 +27,13 @@ def open_airspace() -> Airspace:
 
 @pytest.fixture
 def spec() -> DroneSpec:
-    return DroneSpec(cruise_speed_ms=10, patrol_alt_m=40, endurance_min=30, reserve_pct=20, charge_min=30)
+    return DroneSpec(cruise_speed_ms=10, patrol_alt_m=40, endurance_min=26, charge_min=30)
 
 
 def make_fleet(frame: LocalFrame, airspace: Airspace, n: int, *, drain=100 / 30, charge=None, spec=None,
                hour=14.0):
     spec = spec or DroneSpec()
-    charge = charge if charge is not None else (spec.launch_min_pct - spec.reserve_pct) / spec.charge_min
+    charge = charge if charge is not None else (spec.launch_min_pct - spec.return_pct) / spec.charge_min
     out = {}
     for i in range(n):
         sim = SimVehicle(*ORIGIN, sysid=i + 1, drain_pct_per_min=drain, charge_pct_per_min=charge,

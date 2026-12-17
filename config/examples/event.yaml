@@ -40,10 +40,14 @@ privacy:
 fleet:
   spares: 2
   spec:
+    cells: 6
+    capacity_mah: 12000
     cruise_speed_ms: 8
     patrol_alt_m: 50
-    endurance_min: 35
-    charge_min: 35
+    endurance_min: 28
+    handoff_pct: 35
+    return_pct: 25
+    charge_min: 10
   drones:
   - id: ev-1
     type: sim

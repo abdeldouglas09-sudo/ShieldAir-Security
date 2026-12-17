@@ -25,10 +25,14 @@ airspace:
 fleet:
   spares: 1
   spec:
+    cells: 6
+    capacity_mah: 10000
     cruise_speed_ms: 10
     patrol_alt_m: 40
-    endurance_min: 30
-    charge_min: 40
+    endurance_min: 26
+    handoff_pct: 33
+    return_pct: 23
+    charge_min: 12
   drones:
   - id: wh-1
     type: mavlink
@@ -114,6 +118,16 @@ profiles:
     - [29.7586014, -95.3695928]
     - [29.7588712, -95.3695928]
     - [29.7588712, -95.3700072]
+cameras:
+- name: dock-thermal
+  source: rtsp://${DOCK_CAM_USER}:${DOCK_CAM_PASS}@10.0.20.11:554/stream1
+  sensor: thermal
+  position: [29.7616591, -95.3698]
+  height_m: 8
+  heading_deg: 0
+  pitch_down_deg: 35
+  hfov_deg: 50
+  vfov_deg: 40
 notifications:
   cooldown_s: 90
   escalate_after_s: 60

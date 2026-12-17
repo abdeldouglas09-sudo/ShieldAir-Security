@@ -128,19 +128,115 @@ def _grow(poly: np.ndarray, margin: float) -> np.ndarray:
     return c + d * (1 + margin / np.maximum(r, 1e-6))
 
 
+def ground_outside_mask(pose: CameraPose, area: list[XY], width: int, height: int, *, margin_m: float = 0.0,
+                        mask_sky: bool = True, step: int = 4) -> np.ndarray:
+    """True for pixels whose line of sight meets the ground outside `area`
+    (+ margin_m), and for pixels at or above the horizon when mask_sky is set.
+
+    Used as "privacy corridor" masking: a camera only analyses and records the
+    property it is protecting, never the neighbours' yards, windows or the
+    street beyond. Evaluated on a grid every `step` pixels and expanded, which
+    is plenty for a mask and keeps it real-time.
+    """
+    gw, gh = max(1, math.ceil(width / step)), max(1, math.ceil(height / step))
+    us = (np.arange(gw) * step + step / 2) / width
+    vs = (np.arange(gh) * step + step / 2) / height
+    u, v = np.meshgrid(us, vs)
+    fwd, right, up = _camera_axes(pose)
+    x = (2 * u - 1) * math.tan(math.radians(pose.hfov_deg) / 2)
+    y = (2 * v - 1) * math.tan(math.radians(pose.vfov_deg) / 2)
+    ray = fwd[None, None, :] + x[..., None] * right[None, None, :] - y[..., None] * up[None, None, :]
+    rz = ray[..., 2]
+    hits = rz < -1e-6
+    s = np.where(hits, pose.alt_m / np.where(hits, -rz, 1.0), 0.0)
+    gx = pose.x + ray[..., 0] * s
+    gy = pose.y + ray[..., 1] * s
+    inside = np.zeros(gx.shape, dtype=bool)
+    # Even-odd test against the area, vectorised over the grid.
+    n = len(area)
+    for i in range(n):
+        (xi, yi), (xj, yj) = area[i], area[i - 1]
+        if yi == yj:
+            continue
+        crosses = (yi > gy) != (yj > gy)
+        x_at = (xj - xi) * (gy - yi) / (yj - yi) + xi
+        inside ^= crosses & (gx < x_at)
+    if margin_m > 0:
+        d2 = np.full(gx.shape, np.inf)
+        for i in range(n):
+            (ax, ay), (bx, by) = area[i - 1], area[i]
+            ex, ey = bx - ax, by - ay
+            l2 = ex * ex + ey * ey or 1e-12
+            t = np.clip(((gx - ax) * ex + (gy - ay) * ey) / l2, 0.0, 1.0)
+            d2 = np.minimum(d2, (gx - ax - t * ex) ** 2 + (gy - ay - t * ey) ** 2)
+        inside |= hits & (d2 <= margin_m * margin_m)
+    inside &= hits              # a ray that never meets the ground is not "on site"
+    grid = ~inside
+    if not mask_sky:
+        grid &= hits
+    full = np.repeat(np.repeat(grid, step, axis=0), step, axis=1)
+    return full[:height, :width]
+
+
+def _fill_normalised(mask: np.ndarray, poly: list[tuple[float, float]]) -> None:
+    h, w = mask.shape
+    _fill_polygon(mask, np.array([(u * w, v * h) for u, v in poly], dtype=float))
+
+
 class PrivacyMasker:
-    def __init__(self, facades: list[FacadeMask], *, margin_px: float = 12.0, drop_overlap: float = 0.5):
+    """Builds the per-frame privacy mask from up to three sources:
+
+        facades        windows / balconies projected through the camera pose
+        image_masks    fixed polygons in normalised image coordinates (fixed cameras:
+                       a neighbour's window, a door camera's view into a unit)
+        watch_area     ground polygon the camera may look at; everything whose line
+                       of sight lands outside it (and the sky) is masked
+    """
+
+    def __init__(self, facades: list[FacadeMask], *, margin_px: float = 12.0, drop_overlap: float = 0.5,
+                 image_masks: list[list[tuple[float, float]]] | None = None, watch_area: list[XY] | None = None,
+                 watch_margin_m: float = 0.0, mask_sky: bool = True):
         self.facades = list(facades)
         self.margin_px = margin_px
         self.drop_overlap = drop_overlap
+        self.image_masks = [list(p) for p in image_masks or []]
+        self.watch_area = watch_area
+        self.watch_margin_m = watch_margin_m
+        self.mask_sky = mask_sky
+        self._cache: tuple[tuple, np.ndarray] | None = None
 
-    def mask(self, pose: CameraPose, width: int, height: int) -> np.ndarray:
-        """Bool mask (height x width), True where the frame must be blacked out."""
+    @property
+    def needs_pose(self) -> bool:
+        return bool(self.facades or self.watch_area)
+
+    def with_camera(self, *, image_masks=None, watch_area=None, watch_margin_m: float = 0.0,
+                    mask_sky: bool = True) -> "PrivacyMasker":
+        """Copy of this site masker with per-camera additions."""
+        return PrivacyMasker(self.facades, margin_px=self.margin_px, drop_overlap=self.drop_overlap,
+                             image_masks=[*self.image_masks, *(image_masks or [])],
+                             watch_area=watch_area if watch_area is not None else self.watch_area,
+                             watch_margin_m=watch_margin_m, mask_sky=mask_sky)
+
+    def mask(self, pose: CameraPose | None, width: int, height: int) -> np.ndarray:
+        """Bool mask (height x width), True where the frame must be blacked out.
+
+        Fixed cameras have a constant pose, so the last mask is cached."""
+        key = (pose, width, height)
+        if self._cache is not None and self._cache[0] == key:
+            return self._cache[1]
         m = np.zeros((height, width), dtype=bool)
-        for f in self.facades:
-            poly = project_polygon(pose, f.corners(), width, height)
-            if len(poly) >= 3:
-                _fill_polygon(m, _grow(poly, self.margin_px))
+        if pose is not None:
+            for f in self.facades:
+                poly = project_polygon(pose, f.corners(), width, height)
+                if len(poly) >= 3:
+                    _fill_polygon(m, _grow(poly, self.margin_px))
+            if self.watch_area is not None:
+                m |= ground_outside_mask(pose, self.watch_area, width, height, margin_m=self.watch_margin_m,
+                                         mask_sky=self.mask_sky)
+        for poly in self.image_masks:
+            _fill_normalised(m, poly)
+        m.setflags(write=False)
+        self._cache = (key, m)
         return m
 
     @staticmethod

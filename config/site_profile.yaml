@@ -1,0 +1,266 @@
+# ShieldAir site profile: the one file that describes a site.
+#
+#   cp config/site_profile.yaml config/sites/<my-site>.yaml
+#   python -m shieldair check config/sites/<my-site>.yaml     # validates every field, prints coverage
+#   python -m shieldair plan  config/sites/<my-site>.yaml --hours 8
+#   python -m shieldair detect config/sites/<my-site>.yaml --camera garage-tapo --show
+#
+# Conventions
+#   * Points are [lat, lon] in decimal degrees (WGS84). Polygons are lists of 3+ points, in order.
+#   * Heights are metres above the drone's take-off point (ArduPilot relative altitude).
+#   * Hours are local site time, [start, end), and may wrap midnight: [22, 6] = 22:00-06:00.
+#   * Secrets are NEVER written here. Fields ending in _env name an environment variable, and
+#     ${VAR} inside a camera source is filled from the environment.
+#   * Unknown keys are rejected, so a typo fails `check` instead of silently using a default.
+#   * Anything marked (optional) can be deleted; its default is shown.
+#
+# This template is a valid apartment-complex profile (fictional coordinates in Austin, TX). For a
+# warehouse or an event, change site.type and see the notes marked [warehouse] / [event].
+# Complete examples: config/examples/{apartment,warehouse,event}.yaml
+
+site:
+  name: example-apartments            # used in alert ids and payloads
+  # apartment | warehouse | event. Sets safer defaults where people live or gather:
+  #   apartment  corridors required, min altitude 35 m, max speed 8 m/s, facades (window masks) required
+  #   event      corridors required, min altitude 30 m, max speed 8 m/s, crowd zones become no-fly
+  #   warehouse  corridors optional,  min altitude 25 m, max speed 12 m/s
+  type: apartment
+  timezone: America/Chicago           # (optional, UTC) IANA name; drives armed / quiet hours
+  home: [30.2672, -97.7431]           # origin of the site's metre grid; usually the drone pad
+  boundary:                           # the property line = geofence. Drones never leave it and
+    - [30.2663007, -97.7446619]       # fixed cameras mask everything outside it (cameras: below)
+    - [30.2663007, -97.7415381]
+    - [30.2680993, -97.7415381]
+    - [30.2680993, -97.7446619]
+
+airspace:
+  min_alt_m: 35                       # (optional, site-type default) lowest cruise altitude
+  max_alt_m: 110                      # (optional, 120) ceiling; FAA Part 107 limit is 400 ft (~122 m)
+  geofence_margin_m: 0                # (optional, 0) tolerance outside the boundary
+  corridor_required: true             # (optional, site-type default) fly ONLY inside corridor zones
+  crowd_standoff_m: 15                # (optional, 15) [event] distance kept from every crowd zone
+  zones:
+    # kind: no_fly    never enter (+ standoff_m): pools, playgrounds, neighbours, stages, helipads
+    #       privacy   residential buildings: stay standoff_m from them unless at/above min_alt_m
+    #                 (leave min_alt_m out = never overfly)
+    #       quiet     noise-sensitive: during quiet_hours stay at/above min_alt_m, never hover there
+    #       corridor  approved flight areas (all flight must stay inside when corridor_required)
+    - name: building-a
+      kind: privacy
+      polygon:
+        - [30.2668403, -97.7437248]
+        - [30.2668403, -97.7433083]
+        - [30.2675597, -97.7433083]
+        - [30.2675597, -97.7437248]
+      standoff_m: 25                  # (optional, 0)
+      min_alt_m: 90                   # (optional) overflight allowed only at or above this
+    - name: pool
+      kind: no_fly
+      polygon:
+        - [30.2676497, -97.7432041]
+        - [30.2676497, -97.7429959]
+        - [30.2678295, -97.7429959]
+        - [30.2678295, -97.7432041]
+    - name: north-quiet
+      kind: quiet
+      polygon:
+        - [30.2678295, -97.7446619]
+        - [30.2678295, -97.7431000]
+        - [30.2680993, -97.7431000]
+        - [30.2680993, -97.7446619]
+      min_alt_m: 60
+      quiet_hours: [22, 7]            # (optional; omit = always quiet)
+    - name: south-band                # corridors: one per fence side keeps drones off the buildings
+      kind: corridor
+      polygon:
+        - [30.2663007, -97.7446619]
+        - [30.2663007, -97.7415381]
+        - [30.2665705, -97.7415381]
+        - [30.2665705, -97.7446619]
+    - name: north-band
+      kind: corridor
+      polygon:
+        - [30.2678295, -97.7446619]
+        - [30.2678295, -97.7415381]
+        - [30.2680993, -97.7415381]
+        - [30.2680993, -97.7446619]
+    - name: west-band
+      kind: corridor
+      polygon:
+        - [30.2663007, -97.7446619]
+        - [30.2663007, -97.7443495]
+        - [30.2680993, -97.7443495]
+        - [30.2680993, -97.7446619]
+    - name: east-band
+      kind: corridor
+      polygon:
+        - [30.2663007, -97.7418505]
+        - [30.2663007, -97.7415381]
+        - [30.2680993, -97.7415381]
+        - [30.2680993, -97.7418505]
+  transit_nodes:                      # (optional) waypoints routes may pass through, e.g. corridor
+    - [30.2664356, -97.7445057]       # corners, so a route can turn a corner instead of cutting across
+    - [30.2664356, -97.7416943]
+    - [30.2679644, -97.7416943]
+    - [30.2679644, -97.7445057]
+    - [30.2664086, -97.7431000]
+
+privacy:
+  # Walls with windows / balconies. Projected into every drone and camera frame and blacked out
+  # BEFORE the detector, recorder or live stream see it. Required for apartment sites
+  # (set allow_no_facades: true to override); [warehouse] / [event] usually leave this empty.
+  facades:
+    - name: a-south                   # one entry per wall: ground line a -> b, from bottom_m to top_m
+      a: [30.2668403, -97.7437248]
+      b: [30.2668403, -97.7433083]
+      bottom_m: 0                     # (optional, 0)
+      top_m: 18                       # (optional, 30) roof height
+    - name: a-east
+      a: [30.2668403, -97.7433083]
+      b: [30.2675597, -97.7433083]
+      top_m: 18
+    - name: a-north
+      a: [30.2675597, -97.7433083]
+      b: [30.2675597, -97.7437248]
+      top_m: 18
+    - name: a-west
+      a: [30.2675597, -97.7437248]
+      b: [30.2668403, -97.7437248]
+      top_m: 18
+  margin_px: 12                       # (optional, 12) grow every mask so pose / GPS error never exposes a window edge
+  drop_overlap: 0.5                   # (optional, 0.5) drop a detection this much inside the mask (balcony people)
+  allow_no_facades: false             # (optional, false) apartment sites only
+
+fleet:
+  # Any number of drones. `check` prints how many patrol stations they can hold continuously:
+  #   drones per station = (airborne per sortie + charge_min) / (on-station time per sortie)
+  spares: 0                           # (optional, 0) drones kept back for alert checks and faults
+  max_stations: null                  # (optional) cap on continuous stations
+  station_inset_m: 15                 # (optional, 15) auto stations fly this far inside the boundary
+  max_speed_ms: 8                     # (optional, site-type default) noise and safety limit
+  spec:                               # airframe + battery. Defaults = ShieldAir 6S platform.
+    cells: 6                          # LiPo cells in series (6S: 25.2 V full, 22.2 V nominal)
+    capacity_mah: 10000               # used for the ArduPilot BATT_* values `check` prints
+    endurance_min: 26                 # full pack -> 0 % at patrol cruise, no wind. MEASURE THIS on your airframe
+    handoff_pct: 32                   # 30-35: launch the relief at or before this
+    return_pct: 22                    # 20-25: head home at or before this (above ArduPilot's BATT_LOW)
+    land_reserve_pct: 12              # minimum on touchdown; far / windy stations raise the return level
+    launch_min_pct: 95                # ready for duty
+    charge_min: 60                    # return level -> launch-ready: ~60 on a 1C pad charge, ~10 with pack swaps
+    cruise_speed_ms: 8
+    patrol_alt_m: 45
+    climb_ms: 3.0
+    descend_ms: 1.5
+    wind_drain_per_ms: 0.03           # extra drain per m/s of headwind
+    max_launch_temp_c: 50
+    min_launch_temp_c: 5
+    hot_derate_start_c: 40
+    hot_derate_per_c: 0.01
+  drones:
+    - id: sa-1                        # unique; shown to the security team
+      type: sim                       # sim (built-in simulator) | mavlink (real ArduPilot drone)
+      pad: [30.2664086, -97.7431000]  # (optional, site.home) where this drone takes off / charges
+    - id: sa-2
+      type: mavlink
+      connection: udpin:0.0.0.0:14552 # pymavlink string: /dev/ttyUSB0, udpin:..., tcp:127.0.0.1:5760
+      baud: 57600                     # (optional, 57600) serial radios only
+      target_sysid: 2                 # (optional) MAVLink system id; required when drones share a link
+      signing_key_env: SHIELDAIR_SIGNING_SA2   # (optional) env var with the MAVLink 2 signing passphrase
+      require_signing: true           # (optional, false) refuse unsigned telemetry
+      pad: [30.2664086, -97.7431000]
+  stations: []                        # (optional) explicit patrol routes instead of automatic ones:
+  #  - name: east-fence
+  #    route: [[30.2664356, -97.7416943], [30.2679644, -97.7416943]]
+  #    priority: 0                    # lower = kept first when the fleet shrinks
+
+profiles:
+  # Security detection profiles. Each needs camera / drone poses so detections land on the map.
+  - type: perimeter                   # person / vehicle inside a secured area
+    name: pool-after-hours
+    polygon:
+      - [30.2676317, -97.7432249]
+      - [30.2676317, -97.7429751]
+      - [30.2678475, -97.7429751]
+      - [30.2678475, -97.7432249]
+    armed_hours: [22, 6]              # (optional; omit = always armed)
+    approach_buffer_m: 5              # (optional, 15) low-severity "approaching" band outside
+    include_vehicles: false           # (optional, true)
+    min_confidence: 0.45              # (optional, 0.45)
+  - type: vehicle                     # vehicle dwelling in a restricted zone
+    name: fire-lanes
+    zones:
+      - name: fire-lane-west
+        polygon:
+          - [30.2666604, -97.7442454]
+          - [30.2666604, -97.7440892]
+          - [30.2677396, -97.7440892]
+          - [30.2677396, -97.7442454]
+    min_dwell_s: 60                   # (optional, 20)
+    allowed_hours: null               # (optional) hours when vehicles are fine (e.g. [6, 20] at a dock)
+    min_confidence: 0.45
+  - type: loitering                   # person staying within radius_m for dwell_s
+    name: garage-entries
+    zones:                            # (optional; omit = anywhere on site)
+      - name: garage-south
+        polygon:
+          - [30.2663456, -97.7434124]
+          - [30.2663456, -97.7427876]
+          - [30.2665255, -97.7427876]
+          - [30.2665255, -97.7434124]
+    dwell_s: 300                      # (optional, 300)
+    radius_m: 10                      # (optional, 10)
+    active_hours: [21, 6]             # (optional; omit = always)
+    min_confidence: 0.4
+  - type: crowd                       # [event] people per m2 and sudden growth
+    name: courtyard
+    zones:
+      - name: courtyard
+        polygon:
+          - [30.2668403, -97.7432041]
+          - [30.2668403, -97.7429959]
+          - [30.2675597, -97.7429959]
+          - [30.2675597, -97.7432041]
+    warn_density: 2.0                 # (optional, 2.0) people / m2 -> HIGH
+    critical_density: 4.0             # (optional, 4.0) -> CRITICAL
+    surge_ratio: 1.5                  # (optional, 1.5) count grew this much ...
+    surge_window_s: 60                # (optional, 60) ... within this window ...
+    surge_min_count: 20               # (optional, 20) ... and is at least this many people
+    min_confidence: 0.3
+
+cameras:
+  # Fixed cameras and video sources for `shieldair detect`. A Tapo needs a Camera Account
+  # (Tapo app > camera > Advanced Settings > Camera Account); its RTSP paths are
+  # rtsp://user:pass@<ip>:554/stream1 (main, full resolution) and /stream2 (sub stream, lighter).
+  - name: garage-tapo
+    source: rtsp://${TAPO_USER}:${TAPO_PASS}@192.168.1.50:554/stream2   # or a file path / webcam index
+    sensor: rgb                       # (optional, rgb) rgb | thermal
+    position: [30.2663187, -97.7431000]   # where the camera is mounted
+    height_m: 4                       # lens height above the ground
+    heading_deg: 0                    # direction it faces, 0 = north, 90 = east
+    pitch_down_deg: 30                # tilt below the horizon
+    hfov_deg: 100                     # (optional, 100) horizontal field of view
+    vfov_deg: 55                      # (optional, 55)
+    mask_outside_site: true           # (optional, true) black out everything whose line of sight
+                                      # leaves the boundary: neighbours, street, other buildings
+    outside_margin_m: 5               # (optional, 10) keep this much beyond the fence visible
+    mask_sky: true                    # (optional, true) black out everything at or above the horizon
+    image_masks:                      # (optional) fixed polygons in image coordinates, 0..1 from top-left
+      - [[0.0, 0.0], [0.25, 0.0], [0.25, 0.3], [0.0, 0.3]]   # e.g. a neighbour's window in view
+
+notifications:
+  cooldown_s: 120                     # (optional, 120) repeats of the same kind + zone update one alert
+  escalate_after_s: 90                # (optional, 90) unacknowledged HIGH / CRITICAL alerts escalate
+  channels:
+    - name: log
+      type: log                       # log | webhook
+    - name: dispatch
+      type: webhook                   # HTTPS only; HMAC-signed with X-ShieldAir-Signature + timestamp
+      url: https://soc.example.com/shieldair/alerts
+      secret_env: SHIELDAIR_DISPATCH_SECRET   # env var, at least 32 bytes
+  routes:                             # (optional; default: every channel, every severity)
+    - channels: [log]
+      min_severity: info              # info | low | medium | high | critical
+    - channels: [dispatch]
+      min_severity: medium
+      kinds: null                     # (optional) only these alert kinds, e.g. [perimeter_intrusion, loitering]
+  escalation_channels: [dispatch]     # (optional; default: the alert's own channels)
