@@ -29,6 +29,7 @@ from .flight.energy import DroneSpec
 from .geo import XY, LocalFrame
 from .privacy.airspace import Airspace, Zone, ZoneKind
 from .privacy.masking import CameraPose, FacadeMask, PrivacyMasker
+from .vision.conditions import CONDITIONS, DEFAULT_SETTINGS, ConditionSettings, LightingClassifier, per_condition
 from .vision.profiles import DetectionProfile, build_profiles
 
 SITE_TYPES = ("apartment", "warehouse", "event")
@@ -84,6 +85,13 @@ class SiteConfig:
     notifications: dict = field(default_factory=dict)
     timezone: str = "UTC"
     cameras: list["CameraConfig"] = field(default_factory=list)
+    conditions: dict[str, ConditionSettings] = field(default_factory=lambda: dict(DEFAULT_SETTINGS))
+    lighting: dict = field(default_factory=dict)          # LightingClassifier keyword arguments
+    evidence: dict = field(default_factory=dict)          # raw `evidence:` section (dir, pre_s, post_s, clip)
+
+    def lighting_for(self, camera: "CameraConfig | None") -> LightingClassifier:
+        fixed = camera.lighting if camera is not None and camera.lighting != "auto" else None
+        return LightingClassifier(fixed=fixed, **self.lighting)
 
     def camera(self, name: str) -> "CameraConfig":
         for c in self.cameras:
@@ -125,7 +133,7 @@ def _spec(raw: dict) -> DroneSpec:
 # typo ("standof_m") fails loudly instead of silently using a default. Keep in
 # sync with config/site_profile.yaml (a test checks they match).
 SCHEMA: dict[str, set[str]] = {
-    "": {"site", "airspace", "privacy", "fleet", "profiles", "cameras", "notifications"},
+    "": {"site", "airspace", "privacy", "fleet", "profiles", "cameras", "notifications", "vision", "evidence"},
     "site": {"name", "type", "timezone", "home", "boundary"},
     "airspace": {"min_alt_m", "max_alt_m", "geofence_margin_m", "corridor_required", "crowd_standoff_m", "zones",
                  "transit_nodes"},
@@ -137,17 +145,25 @@ SCHEMA: dict[str, set[str]] = {
     "fleet.drones[]": {"id", "type", "connection", "baud", "target_sysid", "signing_key_env", "require_signing", "pad"},
     "fleet.stations[]": {"name", "route", "priority"},
     "cameras[]": {"name", "source", "sensor", "position", "height_m", "heading_deg", "pitch_down_deg", "hfov_deg",
-                  "vfov_deg", "mask_outside_site", "outside_margin_m", "mask_sky", "image_masks"},
-    "notifications": {"cooldown_s", "escalate_after_s", "channels", "routes", "escalation_channels"},
+                  "vfov_deg", "mask_outside_site", "outside_margin_m", "mask_sky", "image_masks", "lighting"},
+    "notifications": {"cooldown_s", "escalate_after_s", "channels", "routes", "escalation_channels",
+                      "dispatch_channels"},
     "notifications.channels[]": {"name", "type", "url", "secret_env"},
     "notifications.routes[]": {"channels", "min_severity", "kinds"},
+    "vision": {"conditions", "ir_chroma_max", "dark_luma_max", "hold_frames"},
+    "vision.conditions": set(CONDITIONS),
+    "vision.conditions.*": {"detector_conf", "min_box_px"},
+    "evidence": {"dir", "pre_s", "post_s", "clip"},
 }
 PROFILE_KEYS: dict[str, set[str]] = {
-    "perimeter": {"type", "name", "polygon", "approach_buffer_m", "armed_hours", "include_vehicles", "min_confidence"},
+    "perimeter": {"type", "name", "polygon", "approach_buffer_m", "armed_hours", "include_vehicles", "min_confidence",
+                  "confirm_frames", "confirm_s", "confirm_gap_s", "repeat_s"},
     "vehicle": {"type", "name", "zones", "min_dwell_s", "allowed_hours", "min_confidence"},
     "crowd": {"type", "name", "zones", "warn_density", "critical_density", "surge_ratio", "surge_window_s",
               "surge_min_count", "min_confidence"},
     "loitering": {"type", "name", "zones", "dwell_s", "radius_m", "active_hours", "min_confidence"},
+    "weapon": {"type", "name", "cameras", "labels", "min_confidence", "confirm_frames", "confirm_s", "confirm_gap_s",
+               "repeat_s", "require_person", "active_hours"},
 }
 
 
@@ -167,9 +183,14 @@ def validate_keys(raw: dict) -> None:
         return v
 
     check(raw, "", "")
-    for sec in ("site", "airspace", "privacy", "fleet", "notifications"):
+    for sec in ("site", "airspace", "privacy", "fleet", "notifications", "vision", "evidence"):
         if raw.get(sec) is not None:
             check(raw[sec], sec, sec)
+    conds = (raw.get("vision") or {}).get("conditions")
+    if conds is not None:
+        check(conds, "vision.conditions", "vision.conditions")
+        for k, v in conds.items():
+            check(v, "vision.conditions.*", f"vision.conditions.{k}")
     for i, z in enumerate(items(raw.get("airspace") or {}, "zones", "airspace")):
         check(z, "airspace.zones[]", f"airspace.zones[{i}]")
     for i, f in enumerate(items(raw.get("privacy") or {}, "facades", "privacy")):
@@ -204,6 +225,7 @@ class CameraConfig:
     sensor: str
     pose: CameraPose | None
     masker: PrivacyMasker | None
+    lighting: str = "auto"          # auto | day | night (rgb cameras); thermal cameras are always thermal
 
 
 def _cameras(raw: list, frame: LocalFrame, boundary: list[XY], site_masker: PrivacyMasker | None) -> list[CameraConfig]:
@@ -214,6 +236,9 @@ def _cameras(raw: list, frame: LocalFrame, boundary: list[XY], site_masker: Priv
         sensor = str(c.get("sensor", "rgb"))
         if sensor not in ("rgb", "thermal"):
             raise ConfigError(f"{where}: sensor must be rgb or thermal")
+        lighting = str(c.get("lighting", "auto"))
+        if lighting not in ("auto", "day", "night"):
+            raise ConfigError(f"{where}: lighting must be auto, day or night")
         pose = None
         if c.get("position") is not None:
             x, y = frame.to_xy(*_latlon(c["position"], where))
@@ -236,7 +261,7 @@ def _cameras(raw: list, frame: LocalFrame, boundary: list[XY], site_masker: Priv
                                   mask_sky=bool(c.get("mask_sky", True)))
         if not (masker.facades or masker.image_masks or masker.watch_area):
             masker = None
-        out.append(CameraConfig(name, str(_req(c, "source", where)), sensor, pose, masker))
+        out.append(CameraConfig(name, str(_req(c, "source", where)), sensor, pose, masker, lighting))
     if len({c.name for c in out}) != len(out):
         raise ConfigError("duplicate camera names")
     return out
@@ -337,6 +362,41 @@ def _build(raw: dict) -> SiteConfig:
             raise ConfigError(f"{where}: empty route")
         stations.append({"name": str(_req(st, "name", where)), "route": route, "priority": int(st.get("priority", i))})
 
+    cameras = _cameras(raw.get("cameras", []) or [], frame, boundary, masker)
+    by_name = {c.name: c for c in cameras}
+    for i, p in enumerate(profiles_raw):
+        try:
+            per_condition(p.get("min_confidence"), 0.4)
+        except ValueError as exc:
+            raise ConfigError(f"profiles[{i}].min_confidence: {exc}") from exc
+        if p.get("type") != "weapon":
+            continue
+        where = f"profiles[{i}] (weapon)"
+        cams = p.get("cameras") or []
+        if not cams or not p.get("labels"):
+            raise ConfigError(f"{where}: needs cameras (fixed cameras it runs on) and labels (model weapon classes)")
+        for cname in cams:
+            if cname not in by_name:
+                raise ConfigError(f"{where}: no camera named {cname!r} in cameras:")
+            if by_name[cname].sensor == "thermal":
+                raise ConfigError(f"{where}: {cname} is thermal; weapons are not reliably visible in thermal")
+
+    vis = raw.get("vision", {}) or {}
+    conditions = dict(DEFAULT_SETTINGS)
+    for k, v in (vis.get("conditions") or {}).items():
+        base = DEFAULT_SETTINGS[k]
+        conditions[k] = ConditionSettings(float(v.get("detector_conf", base.detector_conf)),
+                                          float(v.get("min_box_px", base.min_box_px)))
+    lighting = {k: float(vis[k]) for k in ("ir_chroma_max", "dark_luma_max") if k in vis}
+    if "hold_frames" in vis:
+        lighting["hold_frames"] = int(vis["hold_frames"])
+
+    notif = raw.get("notifications", {}) or {}
+    chan_names = {c.get("name") for c in notif.get("channels", []) or []}
+    for c in notif.get("dispatch_channels", []) or []:
+        if chan_names and c not in chan_names:
+            raise ConfigError(f"notifications.dispatch_channels: unknown channel {c!r}")
+
     return SiteConfig(
         name=name, site_type=stype, frame=frame, boundary=boundary, airspace=airspace, spec=spec, drones=drones,
         profiles=build_profiles(profiles_raw, frame), profiles_raw=list(profiles_raw), masker=masker,
@@ -344,5 +404,5 @@ def _build(raw: dict) -> SiteConfig:
         spares=int(fleet.get("spares", 0)), max_stations=fleet.get("max_stations"),
         station_inset_m=float(fleet.get("station_inset_m", 15.0)), stations=stations,
         notifications=raw.get("notifications", {}) or {}, timezone=str(site.get("timezone", "UTC")),
-        cameras=_cameras(raw.get("cameras", []) or [], frame, boundary, masker),
+        cameras=cameras, conditions=conditions, lighting=lighting, evidence=raw.get("evidence", {}) or {},
     )

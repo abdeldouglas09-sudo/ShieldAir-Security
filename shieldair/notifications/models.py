@@ -33,6 +33,11 @@ class Alert:
     escalation_level: int = 0
     evidence: list[str] = field(default_factory=list)     # references to privacy-masked snapshots / clips
     source: str = "vision"                                # vision | fleet | operator
+    confidence: float | None = None                       # highest detector confidence seen for this alert
+    sensor: str | None = None                             # rgb | thermal
+    condition: str | None = None                          # day | night | thermal
+    review: str = "none"                                  # none | pending | confirmed | rejected
+    reviewed_by: str | None = None
 
     def to_payload(self) -> dict:
         """What leaves the ground station: no imagery, no track internals."""
@@ -42,4 +47,6 @@ class Alert:
             "updated_at": self.updated_at, "lat": self.lat, "lon": self.lon, "drone_id": self.drone_id,
             "occurrences": self.occurrences, "status": self.status.value, "acknowledged_by": self.acknowledged_by,
             "escalation_level": self.escalation_level, "evidence": list(self.evidence), "source": self.source,
+            "confidence": None if self.confidence is None else round(self.confidence, 3), "sensor": self.sensor,
+            "condition": self.condition, "review": self.review, "reviewed_by": self.reviewed_by,
         }

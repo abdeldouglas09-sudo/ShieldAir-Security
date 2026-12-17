@@ -185,7 +185,14 @@ profiles:
     armed_hours: [22, 6]              # (optional; omit = always armed)
     approach_buffer_m: 5              # (optional, 15) low-severity "approaching" band outside
     include_vehicles: false           # (optional, true)
-    min_confidence: 0.45              # (optional, 0.45)
+    min_confidence:                   # (optional, 0.45) one number, or per condition (see vision: below)
+      day: 0.45
+      night: 0.40                     # IR night video scores lower; tune on your own night clips
+      thermal: 0.40
+    confirm_frames: 3                 # (optional, 3) frames a track must be seen in before it alerts ...
+    confirm_s: 1.0                    # (optional, 1.0) ... spanning at least this long (kills 1-frame blips)
+    confirm_gap_s: 2.0                # (optional, 2.0) a track unseen this long starts counting again
+    repeat_s: 30                      # (optional, 30) while it stays, one event per this many seconds
   - type: vehicle                     # vehicle dwelling in a restricted zone
     name: fire-lanes
     zones:
@@ -226,6 +233,47 @@ profiles:
     surge_window_s: 60                # (optional, 60) ... within this window ...
     surge_min_count: 20               # (optional, 20) ... and is at least this many people
     min_confidence: 0.3
+  - type: weapon                      # OPTIONAL. Possible visible weapon on a CLOSE fixed camera only.
+    name: lobby-entry-weapon          # Needs a custom model (--weapon-model): stock COCO YOLOv8 has no gun
+    cameras: [entry-tapo]             # class. Drones and thermal cameras never run this profile.
+    labels: [handgun, long_gun, knife]   # class names in your weapon model
+    min_confidence: 0.6               # (optional, 0.6) one number or {day:, night:}
+    confirm_frames: 5                 # (optional, 5) frames on one track before an event
+    confirm_s: 1.0                    # (optional, 1.0)
+    confirm_gap_s: 1.0                # (optional, 1.0)
+    repeat_s: 60                      # (optional, 60)
+    require_person: true              # (optional, true) weapon box must be on / next to a person box
+    active_hours: null                # (optional; omit = always)
+    # Every event is CRITICAL, kind possible_weapon, review "pending": it goes to the review channels
+    # with its evidence, and reaches notifications.dispatch_channels only after a person confirms it.
+
+vision:
+  # Thresholds per imaging condition. "night" = a camera's IR night mode (greyscale video, e.g. a Tapo
+  # after dusk) or very dark colour video, detected per frame; "thermal" = cameras with sensor: thermal.
+  # All values are starting GUESSES: tune them on your own day / night / thermal clips.
+  conditions:                         # (optional; defaults: detector_conf 0.25 / 0.30 / 0.25, min_box_px 0)
+    day:
+      detector_conf: 0.25             # detections below this are dropped before any profile
+      min_box_px: 0                   # boxes whose short side is smaller are dropped (noise). Applies to drones
+                                      # too, where a distant person can be a few pixels tall: raise with care
+    night:
+      detector_conf: 0.30             # IR night: stricter (headlights, insects in the IR light, rain)
+      min_box_px: 0
+    thermal:
+      detector_conf: 0.25
+      min_box_px: 0
+  ir_chroma_max: 6                    # (optional, 6) mean colour spread at or below this = IR / monochrome
+  dark_luma_max: 40                   # (optional, 40) mean brightness (0-255) at or below this = low light
+  hold_frames: 10                     # (optional, 10) frames a new condition must last before switching
+
+evidence:
+  # Per alert: privacy-masked snapshot.jpg, clip.mp4 (pre_s before + post_s after) and meta.json, under
+  # <dir>/<camera>/<alert id>/. Stays on the ground station; alerts carry only the paths. Delete per
+  # your retention policy. (optional; omit dir = no evidence)
+  dir: evidence
+  pre_s: 5                            # (optional, 5)
+  post_s: 5                           # (optional, 5)
+  clip: true                          # (optional, true) false = snapshot + metadata only
 
 cameras:
   # Fixed cameras and video sources for `shieldair detect`. A Tapo needs a Camera Account
@@ -246,6 +294,14 @@ cameras:
     mask_sky: true                    # (optional, true) black out everything at or above the horizon
     image_masks:                      # (optional) fixed polygons in image coordinates, 0..1 from top-left
       - [[0.0, 0.0], [0.25, 0.0], [0.25, 0.3], [0.0, 0.3]]   # e.g. a neighbour's window in view
+    lighting: auto                    # (optional, auto) auto | day | night: force one condition's thresholds
+  - name: entry-tapo                  # close camera at the lobby door: main stream (full resolution), which
+    source: rtsp://${TAPO_USER}:${TAPO_PASS}@192.168.1.51:554/stream1   # weapon detection needs
+    position: [30.2668200, -97.7435000]
+    height_m: 2.5
+    heading_deg: 180
+    pitch_down_deg: 20
+    outside_margin_m: 2
 
 notifications:
   cooldown_s: 120                     # (optional, 120) repeats of the same kind + zone update one alert
@@ -264,3 +320,7 @@ notifications:
       min_severity: medium
       kinds: null                     # (optional) only these alert kinds, e.g. [perimeter_intrusion, loitering]
   escalation_channels: [dispatch]     # (optional; default: the alert's own channels)
+  dispatch_channels: []               # (optional, none) channels that SEND PEOPLE (responder paging, police /
+                                      # guard-dispatch integration). Review-required alerts (possible_weapon)
+                                      # reach them only after a person confirms; until then they go to the
+                                      # other channels marked review: pending, with their evidence paths.

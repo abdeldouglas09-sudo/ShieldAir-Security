@@ -36,7 +36,7 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 
 from ..privacy.masking import CameraPose
-from .detection import Severity
+from .detection import WEAPON_PREFIX, Severity
 from .pipeline import FrameResult, VisionPipeline
 
 log = logging.getLogger(__name__)
@@ -197,6 +197,7 @@ class RunStats:
     events: int = 0
     dropped_private: int = 0
     by_kind: dict[str, int] = field(default_factory=dict)
+    by_condition: dict[str, int] = field(default_factory=dict)     # processed frames per day / night / thermal
     seconds: float = 0.0
 
     @property
@@ -219,14 +220,15 @@ def annotate(result: FrameResult) -> np.ndarray:
     h, w = img.shape[:2]
     for d in result.detections:
         p1, p2 = (int(d.x1 * w), int(d.y1 * h)), (int(d.x2 * w), int(d.y2 * h))
-        cv2.rectangle(img, p1, p2, (0, 255, 0), 2)
+        color = (0, 0, 255) if d.label.startswith(WEAPON_PREFIX) else (0, 255, 0)
+        cv2.rectangle(img, p1, p2, color, 2)
         tag = f"{d.label} {d.confidence:.2f}" + (f" #{d.track_id}" if d.track_id is not None else "")
-        cv2.putText(img, tag, (p1[0], max(12, p1[1] - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+        cv2.putText(img, tag, (p1[0], max(12, p1[1] - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     for i, e in enumerate(result.events[:6]):
         cv2.putText(img, f"[{e.severity.name}] {e.message}", (8, 20 + 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     SEVERITY_BGR[e.severity], 1)
-    cv2.putText(img, f"privacy mask {result.mask_fraction * 100:.0f}%", (8, h - 8), cv2.FONT_HERSHEY_SIMPLEX,
-                0.45, (255, 255, 255), 1)
+    cv2.putText(img, f"{result.condition}  privacy mask {result.mask_fraction * 100:.0f}%", (8, h - 8),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
     return img
 
 
@@ -255,7 +257,8 @@ def run_detection(source: FrameSource, pipeline: VisionPipeline, pose: CameraPos
                   sensor: str = "rgb", every: int = 1, max_frames: int | None = None,
                   hour: Callable[[], float | None] = lambda: None, sink: VideoSink | None = None,
                   show: bool = False, on_event: Callable[[dict], None] | None = None,
-                  pose_fn: Callable[[float], CameraPose | None] | None = None) -> RunStats:
+                  pose_fn: Callable[[float], CameraPose | None] | None = None,
+                  on_result: Callable[[float, FrameResult], None] | None = None) -> RunStats:
     """Process frames until the source ends, max_frames is reached or q/Esc is pressed."""
     stats = RunStats()
     started = time.monotonic()
@@ -272,6 +275,9 @@ def run_detection(source: FrameSource, pipeline: VisionPipeline, pose: CameraPos
             stats.processed += 1
             stats.detections += len(res.detections)
             stats.dropped_private += res.dropped_private
+            stats.by_condition[res.condition] = stats.by_condition.get(res.condition, 0) + 1
+            if on_result is not None:
+                on_result(t, res)            # alerts + evidence (service.CameraRunner)
             for e in res.events:
                 stats.events += 1
                 stats.by_kind[e.kind] = stats.by_kind.get(e.kind, 0) + 1

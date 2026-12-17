@@ -15,6 +15,10 @@ VEHICLE_LABELS = frozenset({"car", "truck", "bus", "motorcycle", "van"})
 # else (animals, furniture, ...) is dropped before the profiles run.
 COCO_TO_SECURITY = {"person": PERSON, "car": "car", "truck": "truck", "bus": "bus", "motorcycle": "motorcycle",
                     "bicycle": "bicycle"}
+# Weapon labels are never produced by a stock COCO model (it has no gun class). They come from a
+# custom fine-tuned model and are kept only when a fixed-camera `weapon` profile asks for them
+# (VisionPipeline(extra_labels=...)), always as "weapon:<model class>".
+WEAPON_PREFIX = "weapon:"
 
 
 class Severity(IntEnum):
@@ -36,6 +40,7 @@ class Detection:
     track_id: int | None = None
     sensor: str = "rgb"                 # "rgb" | "thermal"
     ground: XY | None = None            # site-frame position of the box's foot point
+    condition: str = "day"              # "day" | "night" | "thermal" (vision.conditions)
 
     @property
     def foot(self) -> tuple[float, float]:
@@ -49,6 +54,7 @@ class Detection:
 @dataclass
 class SecurityEvent:
     # perimeter_intrusion | perimeter_approach | unauthorized_vehicle | crowd_density | crowd_surge | loitering
+    # | possible_weapon (fixed cameras only, always review_required)
     kind: str
     severity: Severity
     zone: str
@@ -60,6 +66,9 @@ class SecurityEvent:
     drone_id: str | None = None
     sensor: str = "rgb"
     at: float = 0.0
+    condition: str = "day"
+    review_required: bool = False       # a person must confirm before anything is dispatched
+    boxes: list[tuple[float, float, float, float]] = field(default_factory=list)   # normalised, for evidence
 
     def to_dict(self) -> dict:
         d = asdict(self)

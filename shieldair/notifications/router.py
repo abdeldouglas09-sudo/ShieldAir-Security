@@ -10,6 +10,10 @@
                  escalation channels, then again every `escalate_after_s`,
                  up to `max_escalations`
   * evidence   : only privacy-masked snapshots may be attached
+  * review     : a review_required alert (possible weapon) goes to the team's
+                 channels with review "pending" and is held back from
+                 `dispatch_channels` until a person calls confirm(); reject()
+                 closes it. Nothing reaches dispatch on a model's word alone.
 """
 
 from __future__ import annotations
@@ -41,7 +45,8 @@ class AlertRouter:
     def __init__(self, site: str, channels: list[Channel], routes: list[Route], *, frame: LocalFrame | None = None,
                  cooldown_s: float = 120.0, escalate_min: Severity = Severity.HIGH, escalate_after_s: float = 90.0,
                  escalation_channels: list[str] | None = None, max_escalations: int = 3,
-                 on_alert: Callable[[Alert, str], None] | None = None):
+                 on_alert: Callable[[Alert, str], None] | None = None,
+                 dispatch_channels: list[str] | None = None):
         self.site = site
         self.channels = {c.name: c for c in channels}
         for r in routes:
@@ -57,6 +62,13 @@ class AlertRouter:
         self.escalate_min = escalate_min
         self.escalate_after_s = escalate_after_s
         self.escalation_channels = escalation_channels or []
+        for n in dispatch_channels or []:
+            if n not in self.channels:
+                raise ValueError(f"dispatch uses unknown channel {n!r}")
+        # Channels that send people (responder paging, police / guard-dispatch integrations). Review-required
+        # alerts reach them only after confirm(). Review channels (the SOC console) get them at once, marked
+        # review "pending", so a person can look at the evidence.
+        self.dispatch_channels = list(dispatch_channels or [])
         self.max_escalations = max_escalations
         self.on_alert = on_alert
         self.alerts: dict[str, Alert] = {}
@@ -71,11 +83,14 @@ class AlertRouter:
         if event.position is not None and self.frame is not None:
             lat, lon = self.frame.to_latlon(*event.position)
         return self.raise_alert(event.kind, event.severity, event.zone, event.message, now,
-                                lat=lat, lon=lon, drone_id=event.drone_id, source="vision")
+                                lat=lat, lon=lon, drone_id=event.drone_id, source="vision",
+                                confidence=event.confidence or None, sensor=event.sensor, condition=event.condition,
+                                review_required=event.review_required)
 
     def raise_alert(self, kind: str, severity: Severity, zone: str, message: str, now: float, *,
                     lat: float | None = None, lon: float | None = None, drone_id: str | None = None,
-                    source: str = "fleet") -> Alert:
+                    source: str = "fleet", confidence: float | None = None, sensor: str | None = None,
+                    condition: str | None = None, review_required: bool = False) -> Alert:
         existing = self._open_match(kind, zone, now)
         if existing is not None:
             existing.occurrences += 1
@@ -83,13 +98,18 @@ class AlertRouter:
             existing.message = message
             if lat is not None:
                 existing.lat, existing.lon = lat, lon
+            if confidence is not None:
+                existing.confidence = max(existing.confidence or 0.0, confidence)
+            if condition is not None:
+                existing.condition = condition
             if severity > existing.severity:
                 existing.severity = severity
                 self._deliver(existing, "updated", self._route_channels(existing))
             return existing
         alert = Alert(id=f"{self.site}-{next(self._seq):06d}", site=self.site, kind=kind, severity=severity,
                       zone=zone, message=message, created_at=now, updated_at=now, lat=lat, lon=lon,
-                      drone_id=drone_id, source=source)
+                      drone_id=drone_id, source=source, confidence=confidence, sensor=sensor, condition=condition,
+                      review="pending" if review_required else "none")
         self.alerts[alert.id] = alert
         self._deliver(alert, "created", self._route_channels(alert))
         return alert
@@ -118,10 +138,35 @@ class AlertRouter:
             self._deliver(a, "resolved", self._route_channels(a))
         return a
 
+    def confirm(self, alert_id: str, by: str, now: float) -> Alert:
+        """A person looked at the evidence and confirms the threat: now dispatch channels get it."""
+        a = self.alerts[alert_id]
+        if a.review == "pending":
+            a.review, a.reviewed_by, a.updated_at = "confirmed", by, now
+            if a.status is AlertStatus.OPEN:
+                a.status, a.acknowledged_by = AlertStatus.ACKNOWLEDGED, by
+            names = self._route_channels(a)
+            names += [n for n in self.dispatch_channels if n not in names]
+            self._deliver(a, "confirmed", names)
+        return a
+
+    def reject(self, alert_id: str, by: str, now: float) -> Alert:
+        """A person reviewed it and it is not a threat (false detection): closed, never dispatched."""
+        a = self.alerts[alert_id]
+        if a.review == "pending":
+            a.review, a.reviewed_by = "rejected", by
+            self.resolve(alert_id, by, now)
+        return a
+
     def attach_evidence(self, alert_id: str, ref: str, *, privacy_masked: bool) -> None:
         if not privacy_masked:
             raise ValueError("only privacy-masked imagery can be attached to an alert")
         self.alerts[alert_id].evidence.append(ref)
+
+    def notify(self, alert_id: str, event: str) -> None:
+        """Re-send an alert to its channels (e.g. "evidence" once snapshots are attached)."""
+        a = self.alerts[alert_id]
+        self._deliver(a, event, self._route_channels(a))
 
     def tick(self, now: float) -> list[Alert]:
         """Escalate unacknowledged alerts and retry failed deliveries. Call every few seconds."""
@@ -134,7 +179,12 @@ class AlertRouter:
             due = a.created_at + self.escalate_after_s * (a.escalation_level + 1)
             if now >= due:
                 a.escalation_level += 1
-                self._deliver(a, "escalated", self.escalation_channels or self._route_channels(a))
+                if a.review == "pending":      # nag the reviewers; dispatch waits for a person
+                    names = [n for n in (self.escalation_channels or self._route_channels(a))
+                             if n not in self.dispatch_channels] or self._route_channels(a)
+                else:
+                    names = self.escalation_channels or self._route_channels(a)
+                self._deliver(a, "escalated", names)
                 escalated.append(a)
         self._retry_failed()
         return escalated
@@ -150,6 +200,8 @@ class AlertRouter:
         for r in self.routes:
             if r.matches(alert):
                 names += [n for n in r.channels if n not in names]
+        if alert.review in ("pending", "rejected"):
+            names = [n for n in names if n not in self.dispatch_channels]
         return names
 
     def _deliver(self, alert: Alert, event: str, names: list[str]) -> None:
