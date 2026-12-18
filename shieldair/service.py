@@ -1,6 +1,7 @@
 """Wires the packages together for one site.
 
-    frames ─▶ VisionPipeline (per drone) ─▶ SecurityEvents ─▶ AlertRouter ─▶ channels
+    frames ─▶ VisionPipeline (per drone / fixed camera) ─▶ SecurityEvents ─▶ AlertRouter ─▶ channels
+                                                     └──▶ EvidenceRecorder (masked snapshot + clip)
     fleet events (link loss, uncovered station, pilot takeover) ─▶ AlertRouter
     external reports (fixed camera, guard radio) ─▶ FleetOrchestrator.investigate
 
@@ -29,8 +30,9 @@ from .notifications.channels import Channel, LogChannel, WebhookChannel
 from .notifications.router import AlertRouter, Route
 from .privacy.masking import CameraPose
 from .vision.detection import Severity
+from .vision.evidence import EvidenceRecorder
 from .vision.pipeline import Detector, FrameResult, VisionPipeline
-from .vision.profiles import build_profiles
+from .vision.profiles import build_profiles, weapon_labels
 
 log = logging.getLogger(__name__)
 
@@ -97,10 +99,74 @@ def build_router(cfg: SiteConfig, channels: list[Channel] | None = None) -> Aler
                                 set(r["kinds"]) if r.get("kinds") else None))
     routes = routes or [Route(sorted(names), Severity.INFO)]
     escalation = [c for c in n.get("escalation_channels", []) or [] if c in names] or None
+    dispatch = n.get("dispatch_channels")
+    dispatch = [c for c in dispatch if c in names] if dispatch is not None else None
     return AlertRouter(cfg.name, channels, routes, frame=cfg.frame,
                        cooldown_s=float(n.get("cooldown_s", 120.0)),
                        escalate_after_s=float(n.get("escalate_after_s", 90.0)),
-                       escalation_channels=escalation)
+                       escalation_channels=escalation, dispatch_channels=dispatch)
+
+
+def build_recorder(cfg: SiteConfig, camera: str | None, root: str | None = None) -> EvidenceRecorder | None:
+    """Evidence recorder for one camera / drone, if the site (or `root`) names an evidence directory."""
+    ev = cfg.evidence
+    root = root or ev.get("dir")
+    if not root:
+        return None
+    return EvidenceRecorder(os.path.join(root, camera or "camera"), pre_s=float(ev.get("pre_s", 5.0)),
+                            post_s=float(ev.get("post_s", 5.0)), clip=bool(ev.get("clip", True)),
+                            camera=camera, site=cfg.name)
+
+
+def build_camera_pipeline(cfg: SiteConfig, camera, detector: Detector) -> VisionPipeline:
+    """Pipeline for a fixed camera: its masks, pose-dependent profiles, its own weapon profiles,
+    per-condition thresholds and lighting classifier."""
+    name = camera.name if camera is not None else None
+    profiles = build_profiles(cfg.profiles_raw, cfg.frame, camera=name)
+    return VisionPipeline(detector, profiles, masker=camera.masker if camera is not None else cfg.masker,
+                          drone_id=name, conditions=cfg.conditions, lighting=cfg.lighting_for(camera),
+                          extra_labels=weapon_labels(profiles))
+
+
+class CameraRunner:
+    """Turns one camera's FrameResults into alerts (router: dedup, routing, signed webhooks,
+    review gate) and evidence. Used by `shieldair detect` through run_detection(on_result=...)."""
+
+    def __init__(self, router: AlertRouter, recorder: EvidenceRecorder | None = None, *,
+                 on_alert=None, meta: dict | None = None):
+        self.router, self.recorder, self.on_alert = router, recorder, on_alert
+        self.meta = dict(meta or {})
+        self.alerts_created = 0
+
+    def __call__(self, t: float, res: FrameResult, *, tick: bool = True) -> list:
+        """Returns (event, alert, new) for each event of the frame."""
+        out = []
+        if self.recorder is not None:
+            self.recorder.add(t, res)
+        for ev in res.events:
+            alert = self.router.ingest(ev, t)
+            out.append((ev, alert, alert.occurrences == 1))
+            if alert.occurrences == 1:
+                self.alerts_created += 1
+                if self.recorder is not None:
+                    meta = {**self.meta, "kind": ev.kind, "severity": ev.severity.name.lower(), "zone": ev.zone,
+                            "message": ev.message, "sensor": ev.sensor, "condition": ev.condition,
+                            "confidence": round(ev.confidence, 3), "track_ids": ev.track_ids,
+                            "boxes": [list(map(lambda v: round(v, 4), b)) for b in ev.boxes],
+                            "review_required": ev.review_required, "mask_fraction": round(res.mask_fraction, 3),
+                            "frame_size": [res.frame.shape[1], res.frame.shape[0]]}
+                    refs = self.recorder.start(alert.id, t, meta)
+                    for ref in refs:
+                        self.router.attach_evidence(alert.id, ref, privacy_masked=True)
+                    if refs:
+                        self.router.notify(alert.id, "evidence")      # channels learn where the evidence is
+        if tick:
+            self.router.tick(t)
+        return out
+
+    def close(self) -> None:
+        if self.recorder is not None:
+            self.recorder.close()
 
 
 class SecurityOperations:
@@ -117,10 +183,17 @@ class SecurityOperations:
         self._now = 0.0
         # One pipeline per drone, each with its own profile instances (track / dwell state is per camera).
         self.pipelines: dict[str, VisionPipeline] = {}
+        self.camera_pipelines: dict[str, VisionPipeline] = {}
         if detector is not None:
             for d in cfg.drones:
+                # Drones never get weapon profiles (build_profiles without a camera name).
                 self.pipelines[d.id] = VisionPipeline(detector, build_profiles(cfg.profiles_raw, cfg.frame),
-                                                      masker=cfg.masker, drone_id=d.id)
+                                                      masker=cfg.masker, drone_id=d.id, conditions=cfg.conditions,
+                                                      lighting=cfg.lighting_for(None))
+            for c in cfg.cameras:
+                self.camera_pipelines[c.name] = build_camera_pipeline(cfg, c, detector)
+        self.runners = {k: CameraRunner(self.router, build_recorder(cfg, k))
+                        for k in [*self.pipelines, *self.camera_pipelines]}
 
     def local_hour(self) -> float:
         n = datetime.now(self.tz)
@@ -137,10 +210,23 @@ class SecurityOperations:
         self._now = now
         res = self.pipelines[drone_id].process(frame, pose, now, sensor=sensor,
                                                hour=self.local_hour() if hour is None else hour)
-        for ev in res.events:
-            alert = self.router.ingest(ev, now)
-            if ev.severity >= Severity.HIGH and ev.position is not None and alert.occurrences == 1:
+        for ev, _alert, new in self.runners[drone_id](now, res, tick=False):
+            if ev.severity >= Severity.HIGH and ev.position is not None and new:
                 self.vehicles[drone_id].look_at(*self.cfg.frame.to_latlon(*ev.position))
+        return res
+
+    def on_camera_frame(self, camera: str, frame: np.ndarray, now: float, *,
+                        hour: float | None = None) -> FrameResult:
+        """A fixed camera's frame. A new HIGH / CRITICAL alert with a map position sends a drone to
+        observe it from the legal airspace (corridor, patrol altitude): it never descends or chases."""
+        self._now = now
+        cam = self.cfg.camera(camera)
+        res = self.camera_pipelines[camera].process(frame, cam.pose, now, sensor=cam.sensor,
+                                                    hour=self.local_hour() if hour is None else hour)
+        for ev, _alert, new in self.runners[camera](now, res, tick=False):
+            if new and ev.severity >= Severity.HIGH and ev.position is not None:
+                self.fleet.investigate(ev.position, now, self.local_hour() if hour is None else hour,
+                                       reason=f"{ev.kind} at {ev.zone} ({camera})")
         return res
 
     def report_external(self, point: XY, kind: str, severity: Severity, message: str, now: float,

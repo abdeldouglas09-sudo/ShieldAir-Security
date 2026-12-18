@@ -17,5 +17,5 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements.txt opencv-python-headless pytest ruff
-      - run: ruff check shieldair tests
+      - run: ruff check shieldair tests scripts
       - run: python -m pytest
