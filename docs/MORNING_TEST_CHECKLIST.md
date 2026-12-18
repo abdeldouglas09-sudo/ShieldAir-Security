@@ -21,6 +21,7 @@ Use `read -rs TAPO_PASS; export TAPO_PASS` so the password stays out of your she
 - `site.home`, `site.boundary`: your property.
 - `cameras[garage-tapo]`: Tapo IP, `position`, `height_m`, `heading_deg`, `pitch_down_deg`. Without a pose the zone
   profiles stay quiet. Delete `entry-tapo`, and the `weapon` profile that uses it, unless you have weapon weights.
+  Keep the weapon profile and the loader requires `notifications.dispatch_channels` and `notifications.review`.
 - The `perimeter` profile `polygon`: an area of your yard the camera can see.
 - `notifications.channels[dispatch].url`: `http://127.0.0.1:8765/alerts` for testing (plain HTTP works only for localhost).
 - `evidence.dir`: e.g. `out/evidence`.
@@ -136,13 +137,27 @@ shell history, and logs show it as `***`. Repeat after dark to check that the co
 ## 5. Weapon profile (optional, custom weights only)
 
 Stock YOLOv8 has no gun class. Without `--weapon-model`, the `entry-tapo` run only prints a warning. With your own
-weights, run it on a close camera (stream1):
+weights, run it on a close camera's main stream (`/stream1`; the loader refuses `stream2`):
 
 ```bash
+export SHIELDAIR_REVIEW_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export SHIELDAIR_RESPONDER_SECRET=...      # the responders (dispatch) channel's webhook secret
 python -m shieldair detect $S --camera entry-tapo --weapon-model <weapons.pt> --alerts --evidence out/evidence
+# a recorded clip instead (local test only, never with --alerts):
+python -m shieldair detect $S --camera entry-tapo --weapon-model <weapons.pt> --source clips/door.mp4 --allow-clip-replay --review
 ```
 
 Any hit is `possible_weapon`, CRITICAL, `review=pending`. It never reaches `dispatch_channels` until a person confirms it.
+In a second terminal (same `SHIELDAIR_REVIEW_SECRET`):
+
+```bash
+python -m shieldair review $S --list
+python -m shieldair review $S <alert id> --confirm --by <your name> --reason "what you saw in the evidence"
+python -m shieldair review $S <alert id> --reject  --by <your name> --reason "umbrella, not a gun"
+tail -n 3 review_audit.jsonl
+```
+
+Check that only `--confirm` makes the responders channel receive a `confirmed` event.
 
 ## Write down for each run
 

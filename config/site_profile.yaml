@@ -138,6 +138,10 @@ fleet:
   max_stations: null                  # (optional) cap on continuous stations
   station_inset_m: 15                 # (optional, 15) auto stations fly this far inside the boundary
   max_speed_ms: 8                     # (optional, site-type default) noise and safety limit
+  investigate_on_pending_review: true # (optional, true) a fixed-camera alert still waiting for human review
+                                      # (possible weapon) sends a drone to OBSERVE it from legal airspace
+                                      # (corridor, patrol altitude; never descends or chases) before anyone
+                                      # confirms it. false: the drone goes only once a person confirms.
   spec:                               # airframe + battery. Defaults = ShieldAir 6S platform.
     cells: 6                          # LiPo cells in series (6S: 25.2 V full, 22.2 V nominal)
     capacity_mah: 10000               # used for the ArduPilot BATT_* values `check` prints
@@ -313,14 +317,30 @@ notifications:
       type: webhook                   # HTTPS only; HMAC-signed with X-ShieldAir-Signature + timestamp
       url: https://soc.example.com/shieldair/alerts
       secret_env: SHIELDAIR_DISPATCH_SECRET   # env var, at least 32 bytes
+    - name: responders                # guard / responder paging: a channel that SENDS PEOPLE
+      type: webhook
+      url: https://dispatch.example.com/shieldair/page
+      secret_env: SHIELDAIR_RESPONDER_SECRET
   routes:                             # (optional; default: every channel, every severity)
     - channels: [log]
       min_severity: info              # info | low | medium | high | critical
     - channels: [dispatch]
       min_severity: medium
       kinds: null                     # (optional) only these alert kinds, e.g. [perimeter_intrusion, loitering]
+    - channels: [responders]
+      min_severity: high
   escalation_channels: [dispatch]     # (optional; default: the alert's own channels)
-  dispatch_channels: []               # (optional, none) channels that SEND PEOPLE (responder paging, police /
-                                      # guard-dispatch integration). Review-required alerts (possible_weapon)
-                                      # reach them only after a person confirms; until then they go to the
-                                      # other channels marked review: pending, with their evidence paths.
+  dispatch_channels: [responders]     # (optional, none; REQUIRED with a weapon profile) channels that SEND
+                                      # PEOPLE (responder paging, police / guard-dispatch integration).
+                                      # Review-required alerts (possible_weapon) reach them only after a person
+                                      # confirms; until then they go to the other channels marked
+                                      # review: pending, with their evidence paths. With a weapon profile every
+                                      # name must be a channel above and at least one routed channel must be
+                                      # outside this list (where reviewers see pending alerts).
+  review:                             # (optional; REQUIRED with a weapon profile) signed operator endpoint,
+                                      # started by `shieldair detect --alerts` (or --review):
+                                      #   shieldair review <site.yaml> --list
+                                      #   shieldair review <site.yaml> <alert id> --confirm|--reject --by <id> --reason "..."
+    listen: 127.0.0.1:8766            # (optional, 127.0.0.1:8766) keep it on the ground station / LAN
+    secret_env: SHIELDAIR_REVIEW_SECRET   # env var, at least 32 bytes; requests are HMAC-signed
+    audit_log: review_audit.jsonl     # (optional, review_audit.jsonl) who confirmed / rejected what, when, why

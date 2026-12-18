@@ -27,6 +27,8 @@ from .flight.sim import SimVehicle
 from .flight.vehicle import Vehicle
 from .geo import XY
 from .notifications.channels import Channel, LogChannel, WebhookChannel
+from .comms.signing import SignatureError
+from .notifications.review import DEFAULT_LISTEN, ReviewAudit, ReviewServer
 from .notifications.router import AlertRouter, Route
 from .privacy.masking import CameraPose
 from .vision.detection import Severity
@@ -107,6 +109,21 @@ def build_router(cfg: SiteConfig, channels: list[Channel] | None = None) -> Aler
                        escalation_channels=escalation, dispatch_channels=dispatch)
 
 
+def build_review_server(cfg: SiteConfig, router: AlertRouter, listen: str | None = None) -> ReviewServer | None:
+    """The signed operator review endpoint (notifications.review), or None if the site has none."""
+    rv = cfg.notifications.get("review") or {}
+    if not rv.get("secret_env"):
+        return None
+    secret = os.environ.get(rv["secret_env"], "")
+    if not secret:
+        raise ConfigError(f"notifications.review: env var {rv['secret_env']} not set")
+    try:
+        return ReviewServer(router, secret.encode(), listen=listen or str(rv.get("listen", DEFAULT_LISTEN)),
+                            audit=ReviewAudit(rv.get("audit_log") or "review_audit.jsonl"))
+    except SignatureError as exc:
+        raise ConfigError(f"notifications.review: {exc}") from exc
+
+
 def build_recorder(cfg: SiteConfig, camera: str | None, root: str | None = None) -> EvidenceRecorder | None:
     """Evidence recorder for one camera / drone, if the site (or `root`) names an evidence directory."""
     ev = cfg.evidence
@@ -140,6 +157,10 @@ class CameraRunner:
 
     def __call__(self, t: float, res: FrameResult, *, tick: bool = True) -> list:
         """Returns (event, alert, new) for each event of the frame."""
+        with self.router.lock:             # the review endpoint's thread shares the router
+            return self._run(t, res, tick)
+
+    def _run(self, t: float, res: FrameResult, tick: bool) -> list:
         out = []
         if self.recorder is not None:
             self.recorder.add(t, res)
@@ -194,10 +215,25 @@ class SecurityOperations:
                 self.camera_pipelines[c.name] = build_camera_pipeline(cfg, c, detector)
         self.runners = {k: CameraRunner(self.router, build_recorder(cfg, k))
                         for k in [*self.pipelines, *self.camera_pipelines]}
+        self._hold_for_review: set[str] = set()      # pending alerts whose drone check waits for a confirm
+        self._chain_on_alert = self.router.on_alert
+        self.router.on_alert = self._on_alert
 
     def local_hour(self) -> float:
         n = datetime.now(self.tz)
         return n.hour + n.minute / 60
+
+    def _on_alert(self, alert, event: str) -> None:
+        if self._chain_on_alert is not None:
+            self._chain_on_alert(alert, event)
+        if event == "confirmed" and alert.id in self._hold_for_review:
+            # investigate_on_pending_review is off: the drone goes only now that a person confirmed it.
+            self._hold_for_review.discard(alert.id)
+            if alert.lat is not None:
+                self.fleet.investigate(self.cfg.frame.to_xy(alert.lat, alert.lon), self._now, self.local_hour(),
+                                       reason=f"confirmed {alert.kind} at {alert.zone}")
+        elif event == "resolved":
+            self._hold_for_review.discard(alert.id)
 
     def _fleet_event(self, ev: dict) -> None:
         sev = FLEET_SEVERITY.get(ev["severity"], Severity.MEDIUM)
@@ -218,13 +254,18 @@ class SecurityOperations:
     def on_camera_frame(self, camera: str, frame: np.ndarray, now: float, *,
                         hour: float | None = None) -> FrameResult:
         """A fixed camera's frame. A new HIGH / CRITICAL alert with a map position sends a drone to
-        observe it from the legal airspace (corridor, patrol altitude): it never descends or chases."""
+        observe it from the legal airspace (corridor, patrol altitude): it never descends or chases.
+        An alert waiting for human review (possible weapon) does so only if
+        fleet.investigate_on_pending_review is true; otherwise the drone goes once a person confirms."""
         self._now = now
         cam = self.cfg.camera(camera)
         res = self.camera_pipelines[camera].process(frame, cam.pose, now, sensor=cam.sensor,
                                                     hour=self.local_hour() if hour is None else hour)
-        for ev, _alert, new in self.runners[camera](now, res, tick=False):
+        for ev, alert, new in self.runners[camera](now, res, tick=False):
             if new and ev.severity >= Severity.HIGH and ev.position is not None:
+                if ev.review_required and not self.cfg.investigate_on_pending_review:
+                    self._hold_for_review.add(alert.id)
+                    continue
                 self.fleet.investigate(ev.position, now, self.local_hour() if hour is None else hour,
                                        reason=f"{ev.kind} at {ev.zone} ({camera})")
         return res
