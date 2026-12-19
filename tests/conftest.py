@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from shieldair.flight.energy import DroneSpec
@@ -55,3 +57,16 @@ def run(orch, vehicles, start: float, seconds: float, dt: float = 1.0, hour: flo
 
 
 __all__ = ["ORIGIN", "Zone", "make_fleet", "rect", "run"]
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """CI sets SHIELDAIR_NO_SKIPS=1: a skipped test (OpenCV or pymavlink missing) fails the run
+    instead of passing silently."""
+    if not os.environ.get("SHIELDAIR_NO_SKIPS"):
+        return
+    rep = session.config.pluginmanager.get_plugin("terminalreporter")
+    skipped = rep.stats.get("skipped", []) if rep is not None else []
+    if skipped:
+        rep.write_line(f"SHIELDAIR_NO_SKIPS: {len(skipped)} test(s) skipped; install requirements.txt and "
+                       "opencv-python-headless", red=True)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED

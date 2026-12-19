@@ -101,7 +101,12 @@ def test_detect_cli_sends_signed_alerts_and_saves_evidence(tmp_path, monkeypatch
     monkeypatch.setattr("shieldair.vision.yolo.YoloDetector", FakeYolo)
     monkeypatch.setattr("shieldair.notifications.channels._urllib_transport", transport)
     monkeypatch.setenv("SHIELDAIR_DISPATCH_SECRET", SECRET)
-    rc = cli.main(["detect", str(site), "--camera", "garage-tapo", "--hour", "23", "--alerts"])
+    monkeypatch.setenv("SHIELDAIR_RESPONDER_SECRET", SECRET)
+    monkeypatch.setenv("SHIELDAIR_REVIEW_SECRET", SECRET)
+    raw["notifications"]["review"]["audit_log"] = str(tmp_path / "audit.jsonl")
+    site.write_text(yaml.safe_dump(raw))
+    rc = cli.main(["detect", str(site), "--camera", "garage-tapo", "--hour", "23", "--alerts",
+                   "--review-listen", "127.0.0.1:0"])
     assert rc == 0
     err = capsys.readouterr().err
     assert "alerts 1" in err and "conditions {'day': 30}" in err
@@ -121,10 +126,7 @@ def test_detect_cli_sends_signed_alerts_and_saves_evidence(tmp_path, monkeypatch
 
 def test_detect_cli_forced_night_and_weapon_model_warning(tmp_path, monkeypatch, capsys):
     video = make_video(tmp_path / "door.mp4", n=5)
-    raw = yaml.safe_load(TEMPLATE.read_text())
-    raw["cameras"][1]["source"] = str(video)
-    site = tmp_path / "site.yaml"
-    site.write_text(yaml.safe_dump(raw))
+    site = TEMPLATE                                    # entry-tapo stays on its main stream in the config
 
     class FakeYolo:
         def __init__(self, weights, **kw):
@@ -134,9 +136,13 @@ def test_detect_cli_forced_night_and_weapon_model_warning(tmp_path, monkeypatch,
             return []
 
     monkeypatch.setattr("shieldair.vision.yolo.YoloDetector", FakeYolo)
-    assert cli.main(["detect", str(site), "--camera", "entry-tapo", "--condition", "night", "--no-evidence"]) == 0
+    base = ["detect", str(site), "--camera", "entry-tapo", "--source", str(video), "--condition", "night",
+            "--no-evidence"]
+    assert cli.main(base) == 2                          # a clip on a weapon camera needs the explicit flag
+    assert "--allow-clip-replay" in capsys.readouterr().err
+    assert cli.main(base + ["--allow-clip-replay"]) == 0
     err = capsys.readouterr().err
-    assert "need --weapon-model" in err and "conditions {'night': 5}" in err
+    assert "need --weapon-model" in err and "conditions {'night': 5}" in err and "local test only" in err
 
 
 def test_local_webhook_receiver_accepts_signed_and_rejects_forged(tmp_path, capsys, monkeypatch):

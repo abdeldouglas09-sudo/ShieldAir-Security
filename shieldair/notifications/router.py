@@ -14,12 +14,20 @@
                  channels with review "pending" and is held back from
                  `dispatch_channels` until a person calls confirm(); reject()
                  closes it. Nothing reaches dispatch on a model's word alone.
+                 Operators review through notifications/review.py (signed
+                 local endpoint + `shieldair review`), which records who,
+                 when and why.
+
+The router is shared by the detection loop and the review endpoint's thread:
+callers that touch it from more than one thread hold `router.lock`.
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -75,6 +83,8 @@ class AlertRouter:
         self._seq = itertools.count(1)
         self._failed: list[tuple[str, str, str, int]] = []  # (alert id, channel, event, attempts) not delivered
         self.max_delivery_attempts = 10
+        self.lock = threading.RLock()
+        self.last_now = 0.0                                  # latest clock value seen (caller's clock)
 
     # ── Intake ────────────────────────────────────────────────────────────────
 
@@ -91,6 +101,7 @@ class AlertRouter:
                     lat: float | None = None, lon: float | None = None, drone_id: str | None = None,
                     source: str = "fleet", confidence: float | None = None, sensor: str | None = None,
                     condition: str | None = None, review_required: bool = False) -> Alert:
+        self.last_now = max(self.last_now, now)
         existing = self._open_match(kind, zone, now)
         if existing is not None:
             existing.occurrences += 1
@@ -138,11 +149,12 @@ class AlertRouter:
             self._deliver(a, "resolved", self._route_channels(a))
         return a
 
-    def confirm(self, alert_id: str, by: str, now: float) -> Alert:
+    def confirm(self, alert_id: str, by: str, now: float, reason: str | None = None) -> Alert:
         """A person looked at the evidence and confirms the threat: now dispatch channels get it."""
         a = self.alerts[alert_id]
         if a.review == "pending":
             a.review, a.reviewed_by, a.updated_at = "confirmed", by, now
+            a.reviewed_at, a.review_reason = time.time(), reason
             if a.status is AlertStatus.OPEN:
                 a.status, a.acknowledged_by = AlertStatus.ACKNOWLEDGED, by
             names = self._route_channels(a)
@@ -150,11 +162,12 @@ class AlertRouter:
             self._deliver(a, "confirmed", names)
         return a
 
-    def reject(self, alert_id: str, by: str, now: float) -> Alert:
+    def reject(self, alert_id: str, by: str, now: float, reason: str | None = None) -> Alert:
         """A person reviewed it and it is not a threat (false detection): closed, never dispatched."""
         a = self.alerts[alert_id]
         if a.review == "pending":
             a.review, a.reviewed_by = "rejected", by
+            a.reviewed_at, a.review_reason = time.time(), reason
             self.resolve(alert_id, by, now)
         return a
 
@@ -170,6 +183,7 @@ class AlertRouter:
 
     def tick(self, now: float) -> list[Alert]:
         """Escalate unacknowledged alerts and retry failed deliveries. Call every few seconds."""
+        self.last_now = max(self.last_now, now)
         escalated = []
         for a in self.alerts.values():
             if a.status is not AlertStatus.OPEN or a.severity < self.escalate_min:

@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -88,6 +90,13 @@ class SiteConfig:
     conditions: dict[str, ConditionSettings] = field(default_factory=lambda: dict(DEFAULT_SETTINGS))
     lighting: dict = field(default_factory=dict)          # LightingClassifier keyword arguments
     evidence: dict = field(default_factory=dict)          # raw `evidence:` section (dir, pre_s, post_s, clip)
+    # A camera alert still waiting for human review (possible weapon) may send a drone to observe it from
+    # legal airspace before anyone confirms it. False: the drone goes only once a person confirms.
+    investigate_on_pending_review: bool = True
+
+    def weapon_cameras(self) -> set[str]:
+        """Names of the cameras a weapon profile runs on."""
+        return {str(c) for p in self.profiles_raw if p.get("type") == "weapon" for c in p.get("cameras") or []}
 
     def lighting_for(self, camera: "CameraConfig | None") -> LightingClassifier:
         fixed = camera.lighting if camera is not None and camera.lighting != "auto" else None
@@ -98,6 +107,29 @@ class SiteConfig:
             if c.name == name:
                 return c
         raise ConfigError(f"no camera named {name!r} (have: {', '.join(c.name for c in self.cameras) or 'none'})")
+
+
+# Substream / preview-stream URL patterns: Tapo stream2, Hikvision channel x02 (101 = main),
+# Dahua subtype=1, and generic "sub" / "substream" path segments.
+_SUBSTREAM = re.compile(r"stream2|substream|sub_stream|(^|[/_=-])sub($|[/_.&?-])|subtype=[1-9]|channels/\d*0[2-9]$",
+                        re.IGNORECASE)
+
+
+def main_stream_problem(source: str) -> str | None:
+    """Why `source` is not a camera's full-resolution main stream, or None if it looks like one.
+
+    Weapon detection needs the main stream (Tapo stream1): small objects in a person's hand
+    are lost at substream resolution. Files and webcams are not live main streams either."""
+    src = source.strip()
+    if src.isdigit():
+        return "a webcam index, not a camera's main stream"
+    parts = urlsplit(src)
+    if parts.scheme.lower() not in ("rtsp", "rtsps"):
+        return "not an RTSP camera stream (a file or other source)"
+    target = parts.path + ("?" + parts.query if parts.query else "")
+    if _SUBSTREAM.search(target):
+        return f"{parts.path or '/'} is a substream; use the main stream (Tapo: /stream1)"
+    return None
 
 
 def _req(d: dict, key: str, where: str):
@@ -140,14 +172,16 @@ SCHEMA: dict[str, set[str]] = {
     "airspace.zones[]": {"name", "kind", "polygon", "standoff_m", "min_alt_m", "quiet_hours"},
     "privacy": {"facades", "margin_px", "drop_overlap", "allow_no_facades"},
     "privacy.facades[]": {"name", "a", "b", "bottom_m", "top_m"},
-    "fleet": {"spec", "drones", "spares", "max_stations", "station_inset_m", "stations", "max_speed_ms"},
+    "fleet": {"spec", "drones", "spares", "max_stations", "station_inset_m", "stations", "max_speed_ms",
+              "investigate_on_pending_review"},
     "fleet.spec": {f.name for f in dataclasses.fields(DroneSpec)},
     "fleet.drones[]": {"id", "type", "connection", "baud", "target_sysid", "signing_key_env", "require_signing", "pad"},
     "fleet.stations[]": {"name", "route", "priority"},
     "cameras[]": {"name", "source", "sensor", "position", "height_m", "heading_deg", "pitch_down_deg", "hfov_deg",
                   "vfov_deg", "mask_outside_site", "outside_margin_m", "mask_sky", "image_masks", "lighting"},
     "notifications": {"cooldown_s", "escalate_after_s", "channels", "routes", "escalation_channels",
-                      "dispatch_channels"},
+                      "dispatch_channels", "review"},
+    "notifications.review": {"listen", "secret_env", "audit_log"},
     "notifications.channels[]": {"name", "type", "url", "secret_env"},
     "notifications.routes[]": {"channels", "min_severity", "kinds"},
     "vision": {"conditions", "ir_chroma_max", "dark_luma_max", "hold_frames"},
@@ -204,6 +238,8 @@ def validate_keys(raw: dict) -> None:
     for i, c in enumerate(items(raw, "cameras", "config")):
         check(c, "cameras[]", f"cameras[{i}]")
     n = raw.get("notifications") or {}
+    if n.get("review") is not None:
+        check(n["review"], "notifications.review", "notifications.review")
     for key in ("channels", "routes"):
         for i, c in enumerate(items(n, key, "notifications")):
             check(c, f"notifications.{key}[]", f"notifications.{key}[{i}]")
@@ -380,6 +416,13 @@ def _build(raw: dict) -> SiteConfig:
                 raise ConfigError(f"{where}: no camera named {cname!r} in cameras:")
             if by_name[cname].sensor == "thermal":
                 raise ConfigError(f"{where}: {cname} is thermal; weapons are not reliably visible in thermal")
+            src = by_name[cname].source
+            if src.strip().startswith("${") and src.strip().endswith("}") and src.count("${") == 1:
+                continue        # whole URL from the environment: `shieldair detect` checks it once expanded
+            problem = main_stream_problem(src)
+            if problem:
+                raise ConfigError(f"{where}: camera {cname} source {problem}. Weapon detection runs only on a "
+                                  "close camera's main stream (replay a clip with detect --allow-clip-replay)")
 
     vis = raw.get("vision", {}) or {}
     conditions = dict(DEFAULT_SETTINGS)
@@ -393,9 +436,25 @@ def _build(raw: dict) -> SiteConfig:
 
     notif = raw.get("notifications", {}) or {}
     chan_names = {c.get("name") for c in notif.get("channels", []) or []}
-    for c in notif.get("dispatch_channels", []) or []:
-        if chan_names and c not in chan_names:
+    has_weapon = any(p.get("type") == "weapon" for p in profiles_raw)
+    dispatch = notif.get("dispatch_channels", []) or []
+    for c in dispatch:
+        if (chan_names or has_weapon) and c not in chan_names:
             raise ConfigError(f"notifications.dispatch_channels: unknown channel {c!r}")
+    if has_weapon:
+        # Without named dispatch channels the review gate has nothing to hold back: every routed channel,
+        # a responder pager included, would get an unconfirmed weapon alert.
+        if not dispatch:
+            raise ConfigError("a weapon profile needs notifications.dispatch_channels: the channels that send "
+                              "people, which get a possible weapon only after a person confirms it")
+        review = notif.get("review") or {}
+        if not review.get("secret_env"):
+            raise ConfigError("a weapon profile needs notifications.review.secret_env: the signed endpoint "
+                              "operators use to confirm or reject (shieldair review)")
+        routed = {c for r in notif.get("routes", []) or [] for c in r.get("channels", [])} or chan_names
+        if not (routed - set(dispatch)):
+            raise ConfigError("a weapon profile needs a review channel: route at least one channel that is not "
+                              "in dispatch_channels, where operators see pending alerts")
 
     return SiteConfig(
         name=name, site_type=stype, frame=frame, boundary=boundary, airspace=airspace, spec=spec, drones=drones,
@@ -405,4 +464,5 @@ def _build(raw: dict) -> SiteConfig:
         station_inset_m=float(fleet.get("station_inset_m", 15.0)), stations=stations,
         notifications=raw.get("notifications", {}) or {}, timezone=str(site.get("timezone", "UTC")),
         cameras=cameras, conditions=conditions, lighting=lighting, evidence=raw.get("evidence", {}) or {},
+        investigate_on_pending_review=bool(fleet.get("investigate_on_pending_review", True)),
     )

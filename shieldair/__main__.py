@@ -6,6 +6,8 @@
     python -m shieldair detect config/site_profile.yaml --camera gate-tapo --show
     python -m shieldair detect --source clip.mp4 --out masked.mp4      (no site: detections only)
     python -m shieldair detect site.yaml --camera gate-tapo --alerts     (send signed alerts + save evidence)
+    python -m shieldair review site.yaml --list                          (alerts waiting for a person)
+    python -m shieldair review site.yaml <alert id> --confirm --by guard-7 --reason "gun visible in clip"
 """
 
 from __future__ import annotations
@@ -59,6 +61,23 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument("--events", help="also append events as JSON lines to this file")
     d.add_argument("--show", action="store_true", help="preview window (masked); q / Esc to quit")
     d.add_argument("--hour", type=float, help="local hour for armed / quiet hours (default: now in site timezone)")
+    d.add_argument("--allow-clip-replay", action="store_true",
+                   help="let a weapon camera's profile run on a local file / webcam (--source) for testing; "
+                        "substreams are still refused and replays cannot be combined with --alerts")
+    d.add_argument("--review", action="store_true",
+                   help="start the signed operator review endpoint (always on with --alerts)")
+    d.add_argument("--review-listen", help="host:port for the review endpoint (default: notifications.review.listen)")
+
+    r = sub.add_parser("review", help="confirm or reject an alert waiting for human review (possible weapon)")
+    r.add_argument("config", help="site profile (notifications.review: listen + secret_env)")
+    r.add_argument("alert_id", nargs="?")
+    g = r.add_mutually_exclusive_group(required=True)
+    g.add_argument("--confirm", action="store_true", help="threat confirmed: dispatch channels get it")
+    g.add_argument("--reject", action="store_true", help="false detection: close it, never dispatched")
+    g.add_argument("--list", action="store_true", help="list alerts pending review")
+    r.add_argument("--by", help="operator id (recorded in the audit log)")
+    r.add_argument("--reason", help="why (recorded in the audit log)")
+    r.add_argument("--url", help="review endpoint (default: http://<notifications.review.listen>)")
     return ap
 
 
@@ -68,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.command == "detect":
             return _detect(a)
+        if a.command == "review":
+            return _review(a)
         cfg = load_site(a.config)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
@@ -131,11 +152,11 @@ def _sim(cfg: SiteConfig, a) -> int:
 
 def _detect(a) -> int:
     from .notifications.channels import MemoryChannel
-    from .service import CameraRunner, build_camera_pipeline, build_recorder, build_router
+    from .service import CameraRunner, build_camera_pipeline, build_recorder, build_review_server, build_router
     from .vision import live
     from .vision.conditions import LightingClassifier
     from .vision.pipeline import VisionPipeline
-    from .vision.profiles import weapon_labels
+    from .vision.profiles import WeaponProfile, weapon_labels
     from .vision.yolo import CombinedDetector, YoloDetector
 
     cfg = load_site(a.config) if a.config else None
@@ -186,6 +207,18 @@ def _detect(a) -> int:
         print(f"alerts: {'sent to ' + ', '.join(router.channels) if a.alerts else 'local only (add --alerts to send)'}"
               f"; evidence: {recorder.root if recorder else 'off'}", file=sys.stderr)
 
+    if cfg is not None and any(isinstance(p, WeaponProfile) for p in pipeline.profiles):
+        _check_weapon_source(source, a)
+
+    review_srv = None
+    if runner is not None and (a.alerts or a.review):
+        review_srv = build_review_server(cfg, runner.router, a.review_listen)
+        if review_srv is None and a.review:
+            raise ConfigError("--review needs notifications.review (listen, secret_env) in the site profile")
+        if review_srv is not None:
+            review_srv.start()
+            print(f"review endpoint: {review_srv.url} (shieldair review {a.config} --list)", file=sys.stderr)
+
     tz = ZoneInfo(cfg.timezone) if cfg else None
 
     def hour():
@@ -207,6 +240,8 @@ def _detect(a) -> int:
     finally:
         if runner is not None:
             runner.close()
+        if review_srv is not None:
+            review_srv.close()
     print(f"frames {stats.frames}, processed {stats.processed} ({stats.fps:.1f}/s), detections {stats.detections}, "
           f"dropped as private {stats.dropped_private}, events {stats.events} {stats.by_kind}, "
           f"conditions {stats.by_condition}", file=sys.stderr)
@@ -217,6 +252,71 @@ def _detect(a) -> int:
             print(f"  [{al.severity.name}] {al.id} {al.kind} {al.zone}: {al.message} (x{al.occurrences}){review}"
                   + (f" evidence {os.path.dirname(al.evidence[0])}" if al.evidence else ""), file=sys.stderr)
     return 0
+
+
+def _check_weapon_source(source: str, a) -> None:
+    """Weapon profiles run only on a close camera's main stream. A local clip or webcam is allowed
+    for testing with --allow-clip-replay (never with --alerts); substreams never."""
+    from urllib.parse import urlsplit
+
+    from .config import main_stream_problem
+    from .vision.live import expand_env
+
+    try:
+        expanded = expand_env(source)
+    except KeyError as exc:
+        raise ConfigError(str(exc)) from exc
+    problem = main_stream_problem(expanded)
+    if problem is None:
+        return
+    is_stream = urlsplit(expanded).scheme.lower() in ("rtsp", "rtsps", "http", "https")
+    if a.allow_clip_replay and not is_stream:
+        if a.alerts:
+            raise ConfigError("--allow-clip-replay cannot be combined with --alerts: replays never page anyone")
+        print("warning: clip replay on a weapon camera: local test only", file=sys.stderr)
+        return
+    hint = "" if is_stream else " (pass --allow-clip-replay to test a local clip)"
+    raise ConfigError(f"weapon detection runs only on a camera's main stream: source {problem}{hint}")
+
+
+def _review(a) -> int:
+    from .comms.signing import SignatureError
+    from .notifications.review import DEFAULT_LISTEN, list_pending, send_review
+
+    cfg = load_site(a.config)
+    rv = cfg.notifications.get("review") or {}
+    if not rv.get("secret_env"):
+        raise ConfigError("notifications.review.secret_env is not set in the site profile")
+    secret = os.environ.get(rv["secret_env"], "")
+    if not secret:
+        raise ConfigError(f"env var {rv['secret_env']} not set")
+    url = a.url or f"http://{rv.get('listen', DEFAULT_LISTEN)}"
+    try:
+        if a.list:
+            status, body = list_pending(url, secret.encode())
+            if status == 200:
+                for al in body["pending"]:
+                    print(f"{al['id']}  [{al['severity']}] {al['kind']} @ {al['zone']}: {al['message']}"
+                          + (f"  evidence {os.path.dirname(al['evidence'][0])}" if al.get("evidence") else ""))
+                if not body["pending"]:
+                    print("no alerts pending review")
+                return 0
+        else:
+            if not a.alert_id or not a.by or not a.reason:
+                print("give the alert id, --by <operator id> and --reason", file=sys.stderr)
+                return 2
+            status, body = send_review(url, secret.encode(), a.alert_id, "confirm" if a.confirm else "reject",
+                                       a.by, a.reason)
+            if status == 200:
+                al = body["alert"]
+                print(f"{al['id']} {al['review']} by {al['reviewed_by']}"
+                      + ("; dispatch channels notified" if al["review"] == "confirmed" else "; closed, not dispatched"))
+                return 0
+    except (OSError, SignatureError) as exc:
+        print(f"review endpoint {url} unreachable: {exc}", file=sys.stderr)
+        return 1
+    print(f"refused ({status}): {body.get('error')}", file=sys.stderr)
+    return 1
 
 
 class _SinkFps:

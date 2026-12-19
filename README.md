@@ -117,6 +117,9 @@ python -m shieldair detect site.yaml --camera garage-tapo --alerts --evidence ev
 # check night thresholds on a day clip, or a custom weapon model on a close camera
 python -m shieldair detect site.yaml --camera garage-tapo --source day.mp4 --condition night
 python -m shieldair detect site.yaml --camera entry-tapo --weapon-model weapons.pt --alerts
+# operator review of possible-weapon alerts (signed requests to the running detect)
+python -m shieldair review site.yaml --list
+python -m shieldair review site.yaml <alert id> --confirm --by guard-7 --reason "handgun visible in clip"
 ```
 
 False-alarm controls: intrusions need a track seen in `confirm_frames` frames over `confirm_s`
@@ -127,8 +130,17 @@ merges repeats of the same kind + zone within `cooldown_s`. Thresholds switch pe
 Weapons: stock COCO YOLOv8 has no gun class. The `weapon` profile runs only on fixed cameras it
 lists (never on drones or thermal cameras), needs a custom model (`--weapon-model`), and every
 event is `possible_weapon`, CRITICAL, review `pending`: it reaches `notifications.dispatch_channels`
-only after a person calls `AlertRouter.confirm()`. No accuracy is claimed for any of this until it
-is measured on the site's own footage.
+only after an operator confirms it with `shieldair review`. That command sends an HMAC-signed
+request to the review endpoint (`notifications.review`) that `detect --alerts` runs. Each confirm,
+reject and refused request is appended to `review_audit.jsonl` with the operator, UTC time and
+reason. The config loader enforces this setup. A weapon profile needs non-empty
+`dispatch_channels`, at least one routed channel that isn't a dispatch channel (where reviewers
+see pending alerts) and `notifications.review.secret_env`. Every camera the profile lists must use
+an RTSP main stream (Tapo `/stream1`), not a substream, file or webcam. To test with a recorded
+clip, pass `detect --source clip.mp4 --allow-clip-replay`; replays can't be combined with
+`--alerts`. `fleet.investigate_on_pending_review` (default true) decides whether a drone goes to
+observe a pending alert from legal airspace before anyone confirms it. No accuracy is claimed for
+any of this until it is measured on the site's own footage.
 
 Privacy masks are applied to every frame before the model sees it: projected window / balcony
 facades, the camera's fixed `image_masks`, and (with `mask_outside_site`) everything whose line

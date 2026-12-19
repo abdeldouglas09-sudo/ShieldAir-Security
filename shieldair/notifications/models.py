@@ -38,6 +38,8 @@ class Alert:
     condition: str | None = None                          # day | night | thermal
     review: str = "none"                                  # none | pending | confirmed | rejected
     reviewed_by: str | None = None
+    reviewed_at: float | None = None                      # wall-clock UTC epoch seconds of the review
+    review_reason: str | None = None
 
     def to_payload(self) -> dict:
         """What leaves the ground station: no imagery, no track internals."""
@@ -49,4 +51,5 @@ class Alert:
             "escalation_level": self.escalation_level, "evidence": list(self.evidence), "source": self.source,
             "confidence": None if self.confidence is None else round(self.confidence, 3), "sensor": self.sensor,
             "condition": self.condition, "review": self.review, "reviewed_by": self.reviewed_by,
+            "reviewed_at": self.reviewed_at, "review_reason": self.review_reason,
         }

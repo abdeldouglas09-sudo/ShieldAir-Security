@@ -18,4 +18,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements.txt opencv-python-headless pytest ruff
       - run: ruff check shieldair tests scripts
-      - run: python -m pytest
+      - run: python -c "import cv2, pymavlink; print('cv2', cv2.__version__)"
+      - run: python -m pytest -rs
+        env:
+          SHIELDAIR_NO_SKIPS: "1"     # a skipped test fails CI (no silent OpenCV / pymavlink gaps)
